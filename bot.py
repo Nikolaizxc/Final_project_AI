@@ -346,7 +346,7 @@ async def search_for_emb(telegram_id: int, text: str, message_id):
             await asyncio.to_thread(log_error, telegram_id, message_id, "emb_error", type(e).__name__)
             return [None, "error"]
         if len(emb_vec) != len(emb):
-            await asyncio.to_thread(log_error, telegram_id, message_id, "vector_error", type(e).__name__)
+            await asyncio.to_thread(log_error, telegram_id, message_id, "vector_error", "ValueError")
             return [None, "error"]
         try:
             similarity = np.dot(emb_vec, emb)

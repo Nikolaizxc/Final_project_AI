@@ -149,10 +149,9 @@ def extract(text: str, timezone ,model: str) -> list[dict]:
 
                 # временная проблема: ждём (1, 2, 4 с + случайная добавка) и повторяем
                 time.sleep(2 ** attempt + random.uniform(0, 1))
-                if e.code == 429:
-                    print(e.code)
             # 400/401/403 и т.п.: повтор бессмыслен
-            return [{"type": "error", "reason": last_error}]
+            else:
+                return [{"type": "error", "reason": last_error}]
 
         except Exception as e:
             # кривой JSON, плохая дата и т.п.: пробуем следующую модель
