@@ -294,10 +294,12 @@ async def save_note(uid: int, message_id: int | None, subject: str | None,
     note_id = str(uuid.uuid4())
     try:
         await asyncio.to_thread(append_note, uid, note_id, subject, text)   # сначала файл
-        emb = await asyncio.to_thread(embedd_document, text)
-        await asyncio.to_thread(add_note_index, uid, note_id, subject, valid_until, text,emb) # DataBese
+        try:
+            emb = await asyncio.to_thread(embedd_document, text)
+            await asyncio.to_thread(add_note_index, uid, note_id, subject, valid_until, text,emb) # DataBese
+        except Exception as e:
+            await asyncio.to_thread(log_error, uid, message_id, "create_embedding", type(e).__name__)
     except Exception as e:
-        print(e)
         await asyncio.to_thread(log_error, uid, message_id, "notes", type(e).__name__)
         return "error"
     return "saved"
@@ -337,12 +339,21 @@ async def search_for_emb(telegram_id: int, text: str, message_id):
         try:
             emb_vec = from_blob(emb_try)
         except blob_error as e:
-            await asyncio.to_thread(log_error, telegram_id, message_id, "notes", e.type)
+            await asyncio.to_thread(log_error, telegram_id, message_id, "blob_error", e.type)
             return [None, "error"]
         except Exception as e:
-            await asyncio.to_thread(log_error, telegram_id, message_id, "notes", type(e).__name__)
+            await asyncio.to_thread(log_error, telegram_id, message_id, "emb_error", type(e).__name__)
             return [None, "error"]
-        similarity = np.dot(emb_vec, emb)
+        try:
+            similarity = np.dot(emb_vec, emb)
+        except Exception as e:
+            if emb_vec and emb:
+                if len(emb_vec) != len(emb):
+                    await asyncio.to_thread(log_error, telegram_id, message_id, "len_vector_error", type(e).__name__)
+                    return [None, "error"]
+            else:
+                await asyncio.to_thread(log_error, telegram_id, message_id, "vector_error", type(e).__name__)
+                return [None, "error"]
         if similarity > MIN_EMB_CONFIDENCE:
             print(similarity)
             emb_holder = max(emb_holder, next(([x['text'], similarity] for x in all_notes if x['note_id'] == note["note_id"]), [None, 0]), key=lambda x:x[1])
@@ -381,16 +392,18 @@ async def process_item(user: dict, item: dict, message_id: int) -> tuple[str, st
         else:
             if res[1] == "error":
                 return (f"внутренняя ошибка, попробуй снова", "error")
+            if res[1] == "no":
+                return (f"у тебя нет активных заметок", "done") 
             new_res = await search_for_emb(uid, item.get('original'), message_id)
             if new_res[0]:
                 return (f"вот ответ на твой вопрос: \n {new_res[0]}","done")
             else:
-                if isinstance(res[1], int):
+                if isinstance(new_res[1], int):
 
                     return (f"не нашел ничего подходящего", "clarify")
-                elif res[1] == "error":
+                elif new_res[1] == "error":
                     return (f"внутренняя ошибка, попробуй снова", "error")
-                elif res[1] == "no":
+                elif new_res[1] == "no":
                     return (f"у тебя нет активных заметок", "done")
                 else:
                     return (f"попробуй позже, неизвестная ошибка", "error")
