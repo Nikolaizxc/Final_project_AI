@@ -20,7 +20,7 @@ from db import (init_db, get_user, save_message, set_message_status, save_result
                 set_reputation, check_junk)
 #бд
 from extract import extract, MODELS
-from embeddings import from_blob, embedd_query, _to_unit, embedd_document
+from embeddings import from_blob, embedd_query, _to_unit, embedd_document, blob_error
 #файл для запроса к ии
 from quality_reply import check
 #проверка по нграмме, в файле подробнее
@@ -60,9 +60,9 @@ def route(item: dict) -> str:
     if t == "junk":
         return "junk"
     if t == "question":
-        return "answer"          # TODO: RAG
+        return "answer"       
     if t == "info":
-        return "note"            # TODO: notes.md
+        return "note"            
     if t == "question-date":
         if not item.get("first_date") or not item.get("second_date"):
             return "clarify"
@@ -140,7 +140,7 @@ async def extract_checked(text: str, tz: ZoneInfo, model) -> list[dict]:
         i["attempt"] = 1
         i["original"] = text
         if i["type"] != "junk":
-            i["quality_score"] = 1#check(text, [i.get("summary") or ""])
+            i["quality_score"] = check(text, [i.get("summary") or ""])
             if i["quality_score"] < MIN_QUALITY:
                 bad_quality = True
         if i["type"] in ("info", "junk") and i.get("date"):
@@ -295,7 +295,7 @@ async def save_note(uid: int, message_id: int | None, subject: str | None,
     try:
         await asyncio.to_thread(append_note, uid, note_id, subject, text)   # сначала файл
         emb = await asyncio.to_thread(embedd_document, text)
-        await asyncio.to_thread(add_note_index, uid, note_id, subject, valid_until, h,emb)
+        await asyncio.to_thread(add_note_index, uid, note_id, subject, valid_until, text,emb) # DataBese
     except Exception as e:
         print(e)
         await asyncio.to_thread(log_error, uid, message_id, "notes", type(e).__name__)
@@ -336,9 +336,11 @@ async def search_for_emb(telegram_id: int, text: str, message_id):
             continue
         try:
             emb_vec = from_blob(emb_try)
+        except blob_error as e:
+            await asyncio.to_thread(log_error, telegram_id, message_id, "notes", e.type)
+            return [None, "error"]
         except Exception as e:
             await asyncio.to_thread(log_error, telegram_id, message_id, "notes", type(e).__name__)
-            
             return [None, "error"]
         similarity = np.dot(emb_vec, emb)
         if similarity > MIN_EMB_CONFIDENCE:
@@ -377,16 +379,21 @@ async def process_item(user: dict, item: dict, message_id: int) -> tuple[str, st
         if res[0]:
             return (f"вот ответ на твой вопрос: \n {res[0]}", "done")
         else:
+            if res[1] == "error":
+                return (f"внутренняя ошибка, попробуй снова", "error")
             new_res = await search_for_emb(uid, item.get('original'), message_id)
             if new_res[0]:
                 return (f"вот ответ на твой вопрос: \n {new_res[0]}","done")
             else:
                 if isinstance(res[1], int):
 
-                    return (f"не нашел ничего", "clarify")
+                    return (f"не нашел ничего подходящего", "clarify")
                 elif res[1] == "error":
                     return (f"внутренняя ошибка, попробуй снова", "error")
-
+                elif res[1] == "no":
+                    return (f"у тебя нет активных заметок", "done")
+                else:
+                    return (f"попробуй позже, неизвестная ошибка", "error")
     if branch == "question-date":
         return await get_per_events(user, item["first_date"], item["second_date"])
     if branch == "note":
@@ -413,6 +420,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     msg = update.message
     uid = update.effective_user.id
     user = await asyncio.to_thread(get_user, uid)
+    if user is None:
+        await msg.reply_text("Сначала подключи календарь: /start")
+        return                                           # ИИ не вызываем
     if user["account_rep"] <= 3000:
         await msg.reply_text("Вы были заблокированы за нарушение правил бота")
         return 
@@ -421,9 +431,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         # скачиваем фото, если оно есть (это байты, а не msg.photo)
     photo_bytes = None
 
-    if user is None:
-        await msg.reply_text("Сначала подключи календарь: /start")
-        return                                           # ИИ не вызываем
 
     if len(text) < 3 and not photo:
         await msg.reply_text("Слишком короткое сообщение, не стал разбирать.")
