@@ -93,7 +93,7 @@ async def save_note(uid: int, message_id: int | None, subject: str | None,
         emb = await asyncio.to_thread(embedd_document, text)
         blob = to_blob(emb)
         await asyncio.to_thread(append_note, uid, note_id, subject, text)
-        await asyncio.to_thread(add_note_index, uid, note_id, subject, valid_until, h, blob)
+        await asyncio.to_thread(add_note_index, uid, note_id, subject, valid_until, text, blob)
     except Exception as e:
         await asyncio.to_thread(log_error, uid, message_id, "notes", type(e).__name__)
         return "error"
