@@ -21,13 +21,13 @@ def esc(s: str) -> str:
              .replace(",", "\\,").replace("\r", "").replace("\n", "\\n"))
 
 #создание ics текста, несколько раз используется, вынес в отд функцию
-def create_ics(item, t_zne, id):
+def create_ics(item, t_zne, id, lesson_timedelta):
     #print(id)
     if item["time"]:
         parsed_date = datetime.strptime(item["date"], "%Y-%m-%d").date()
         parsed_time = datetime.strptime(item["time"], "%H:%M").time()
         t_start = datetime.combine(parsed_date, parsed_time)
-        t_end = t_start + timedelta(minutes=90)
+        t_end = t_start + timedelta(minutes=lesson_timedelta)
         ical_data = (
             "BEGIN:VCALENDAR\r\n"
             "VERSION:2.0\r\n"
@@ -86,7 +86,7 @@ def check_yandex(login: str, password: str, cal_name: str) -> tuple[bool, str]:
 #создание событие
 def create_event(user, item, id):
     
-    ical_data = create_ics(item, user["timezone"], id)
+    ical_data = create_ics(item, user["timezone"], id, user["event_minutes"])
 
     with caldav.get_davclient(url="https://caldav.yandex.ru", username=user["yandex_login"],password=decrypt_secret(user["yandex_password"]) ) as client:
         principal = client.get_principal()
@@ -100,14 +100,16 @@ def create_event(user, item, id):
         )
         if not target_cal:
             raise RuntimeError(f"Рабочий календарь {user["calendar_name"]} не найден")
+        
         event = target_cal.save_event(ical_data)
+
         print(f"Успешно создано! URL события: {event.url}")
 
 
 
 #перенос события
 def reschedule_event(user, item, id):
-    ical_data = create_ics(item, user["timezone"], id)
+    ical_data = create_ics(item, user["timezone"], id, user["event_minutes"])
     with caldav.get_davclient(url="https://caldav.yandex.ru", username=user["yandex_login"],password=decrypt_secret(user["yandex_password"]) ) as client:
         principal = client.get_principal()
         calendars = principal.get_calendars()

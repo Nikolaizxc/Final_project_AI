@@ -194,7 +194,7 @@ async def do_reschedule(user: dict, item: dict, message_id: int) -> tuple[str, s
     scored = [(s, c) for s, c in scored if s >= SUBJECT_MIN]
 
     if not scored:
-        return f"Не нашёл событие «{item['subject']}» около {item['old_date']}.", "clarify"
+        return f"Не нашёл событие «{item['subject']}» около {item['date']}.", "clarify"
     if len(scored) > 1 and scored[0][0] - scored[1][0] < AMBIGUITY: 
         names = ", ".join(f"{c['subject'] or 'без предмета'} {c['date']}" for _, c in scored[:3])
         return f"Нашёл несколько похожих: {names}. Уточни дату или предмет. ", "clarify" #хз как тут сделать так, чтобы был выбор. Саммари скорее всего будет одинаковым, я даже не представляю как выбрать, надеюсь на тестах такого не будет 

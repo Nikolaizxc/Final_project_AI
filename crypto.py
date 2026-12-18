@@ -5,13 +5,13 @@ from dotenv import load_dotenv
 from cryptography.fernet import Fernet, InvalidToken
 load_dotenv()
 key = os.getenv("SEC_KEY")
+
+if not key:
+    raise RuntimeError("Нет ключа шифрования(SEC_KEY) в .env")
 _fernet = Fernet(key)
 
 class CryptoError(Exception):
     """Не удалось расшифровать данные (неверный ключ или повреждённая строка)."""
-
-if not key:
-    raise RuntimeError("Нет ключа шифрования(SEC_KEY) в .env")
 
 
 def encrypt_secret(text: str):
