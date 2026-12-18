@@ -101,7 +101,7 @@ def extract_from_image(image: bytes, mime_type: str = "image/jpeg",
                        caption: str = "", tz=None, models: list[str] | None = None) -> dict:
     """Возвращает словарь: kind, transcription, events, notes, model.
     При полном провале: {'kind': 'error', 'reason': ..., 'events': [], 'notes': []}."""
-    models = models or VISION_MODELS
+    models = models or VISION_MODELS["default"]
     now = datetime.now(tz)
     prompt = (f"Сегодня {now:%Y-%m-%d}, {WEEKDAYS[now.weekday()]}.\n"
               f"Подпись пользователя: {caption or '(нет)'}\n"

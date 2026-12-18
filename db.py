@@ -231,7 +231,7 @@ def drop_event(event_id: int) -> None:
 
 def add_note_index(telegram_id: int, note_id: str, subject: str | None,
                    valid_until: str | None, text: str, embedding) -> None:
-    text_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    text_hash = hashlib.sha256(text.strip().encode("utf-8")).hexdigest()
     with closing(get_connection()) as conn:
         with conn:
             conn.execute(
