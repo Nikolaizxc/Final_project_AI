@@ -26,6 +26,7 @@ from quality_reply import check
 #проверка по нграмме, в файле подробнее
 from crypto import CryptoError
 #ошибка при несовпадении кода шифрования
+from guard import check_message
 from calendar_yandex import create_event, reschedule_event,del_event ,EventNotFound  # последнее это класс ошибки
 
 from onboarding import build_onboarding_handler #вынесено в отдельный файл тк писал его ии
@@ -104,13 +105,53 @@ def final_status(statuses: list[str]) -> str:
     return "done"
 
 
+GUARD_METHODS = ("svd_lr", "svd_knn")
+GUARD_BLOCK_TEXT = (
+    "Вы были заблокированы за попытку промт-инъекции. Для изменения статуса "
+    "свяжитесь с кем-то из администраторов бота по контактам, указанным в презентации"
+)
+GUARD_PHOTO_SUSPICIOUS_TEXT = (
+    "На изображении найдено подозрительное сообщение, похожее на попытку "
+    "промт-инъекции. Обработка остановлена. Пожалуйста, загрузите другое изображение."
+)
+
+
+def _get_guard_key(text: str) -> int:
+    """Самый строгий ключ защиты: 1 — опасно, 2 — подозрительно, 3 — безопасно."""
+    return min(check_message(text, method)["flag"] for method in GUARD_METHODS)
+
+
 # ---------- ИИ с проверкой ----------
-async def extract_w_photo(caption: str, image: bytes, tz: ZoneInfo) -> dict:
+async def extract_w_photo(caption: str, image: bytes, tz: ZoneInfo,
+                          user: dict, message_id: int, status_msg) -> dict:
     result = await asyncio.to_thread(extract_from_image, image, "image/jpeg", caption, tz)
 
     if result["kind"] == "error":
         result["items"] = [{"type": "error", "reason": result["reason"]}]
         return result
+
+    uid = user["telegram_id"]
+    guard_key = result.get("guard_key")
+    if guard_key is None:
+        guard_key = {"danger": 1, "clarify": 2}.get(result.get("kind"), 3)
+    match guard_key:
+        case 1:
+            await asyncio.to_thread(set_reputation, uid, -10000)
+            await asyncio.to_thread(log_error, uid, message_id, "ai",
+                                     "guard: prompt injection in image")
+            await asyncio.to_thread(set_message_status, message_id, "rejected")
+            await status_msg.edit_text(GUARD_BLOCK_TEXT)
+            result.update(handled=True, items=[], events=[], notes=[])
+            return result
+        case 2:
+            await asyncio.to_thread(log_error, uid, message_id, "ai",
+                                     "guard: suspicious text in image")
+            await asyncio.to_thread(set_message_status, message_id, "clarify")
+            await status_msg.edit_text(GUARD_PHOTO_SUSPICIOUS_TEXT)
+            result.update(handled=True, items=[], events=[], notes=[])
+            return result
+        case 3:
+            pass
 
     original = f"{caption} {result['transcription']}".strip()[:500]
     items = []
@@ -256,7 +297,7 @@ async def cancel_event(user: dict, item: dict, message_id: int):
     scored = [(s, c) for s, c in scored if s >= SUBJECT_MIN]
 
     if not scored:
-        return f"Не нашёл событие «{item['subject']}» около {item['old_date']}.", "clarify"
+        return f"Не нашёл событие «{item['subject']}» около {item['date']}.", "clarify"
     if len(scored) > 1 and scored[0][0] - scored[1][0] < AMBIGUITY: 
         names = ", ".join(f"{c['subject'] or 'без предмета'} {c['date']}" for _, c in scored[:3])
         return f"Нашёл несколько похожих: {names}. Уточни дату или предмет. ", "clarify" #хз как тут сделать так, чтобы был выбор. Саммари скорее всего будет одинаковым, я даже не представляю как выбрать, надеюсь на тестах такого не будет 
@@ -440,6 +481,19 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return 
     photo = msg.photo
     text = (msg.text if not photo else msg.caption or "").strip()
+
+    guard_key = await asyncio.to_thread(_get_guard_key, text)
+    match guard_key:
+        case 1:
+            await asyncio.to_thread(set_reputation, uid, -10000) 
+            await msg.reply_text(GUARD_BLOCK_TEXT)
+            return
+        case 2:
+            await msg.reply_text("Ваше сообщение было помечено как подозрительное. Пожалуйста, попробуйте ввести снова. Если вы пытаетесь найти что-то в заметках, то допишите в конец \"найди в заметках \" ")
+            return
+        case 3:
+            pass
+
         # скачиваем фото, если оно есть (это байты, а не msg.photo)
     photo_bytes = None
 
@@ -472,8 +526,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 user_model = "default" if user["account_rep"] > 5000 else "low_rep"
                 items = await asyncio.wait_for(extract_checked(text, tz,user_model), timeout=AI_TIMEOUT)
             else:
-                res = await asyncio.wait_for(extract_w_photo(text, photo_bytes, tz),
-                                             timeout=AI_TIMEOUT)
+                res = await asyncio.wait_for(
+                    extract_w_photo(text, photo_bytes, tz, user, message_id, status_msg),
+                    timeout=AI_TIMEOUT
+                )
+                if res.get("handled"):
+                    return
                 items, notes = res["items"], res["notes"]
     except asyncio.TimeoutError:
         items = [{"type": "error", "reason": "таймаут разбора"}]

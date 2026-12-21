@@ -6,9 +6,16 @@ from pydantic import BaseModel
 
 from extract import client, MODELS, WEEKDAYS      # тот же клиент и список дней, что в extract.py
 from quality_reply import check
+from guard import check_message
 
 VISION_MODELS = MODELS        # оставь только модели, которые принимают изображения
 MIN_QUALITY = 0.6
+GUARD_METHODS = ("svd_lr", "svd_knn")
+
+
+def _get_guard_key(text: str) -> int:
+    """Самый строгий ключ защиты: 1 — опасно, 2 — подозрительно, 3 — безопасно."""
+    return min(check_message(text, method)["flag"] for method in GUARD_METHODS)
 
 
 class ImageEvent(BaseModel):          # то, что пойдёт в БД и календарь
@@ -99,9 +106,10 @@ def _ask_image(model: str, image: bytes, mime_type: str, prompt: str, caption: s
 
 def extract_from_image(image: bytes, mime_type: str = "image/jpeg",
                        caption: str = "", tz=None, models: list[str] | None = None) -> dict:
-    """Возвращает словарь: kind, transcription, events, notes, model.
+    """Возвращает словарь: kind, transcription, events, notes, model, guard_key.
+    guard_key: 1 — опасный текст с картинки, 2 — подозрительный, 3 — безопасный.
     При полном провале: {'kind': 'error', 'reason': ..., 'events': [], 'notes': []}."""
-    models = models or VISION_MODELS["default"]
+    models = models or [VISION_MODELS["default"]]
     now = datetime.now(tz)
     prompt = (f"Сегодня {now:%Y-%m-%d}, {WEEKDAYS[now.weekday()]}.\n"
               f"Подпись пользователя: {caption or '(нет)'}\n"
@@ -111,10 +119,25 @@ def extract_from_image(image: bytes, mime_type: str = "image/jpeg",
     for model in models:                            # один запрос на модель
         print(model)
         try:
-            return _ask_image(model, image, mime_type, prompt, caption)
+            result = _ask_image(model, image, mime_type, prompt, caption)
         except Exception as e:
             last_error = f"{model}: {type(e).__name__}: {e}"
             print(last_error)
             continue
 
+        guard_key = _get_guard_key(result["transcription"])
+        result["guard_key"] = guard_key
+        match guard_key:
+            case 1:
+                result["kind"] = "danger"
+                result["events"] = []
+                result["notes"] = []
+            case 2:
+                result["kind"] = "clarify"
+                result["events"] = []
+                result["notes"] = []
+            case 3:
+                pass
+
+        return result
     return {"kind": "error", "reason": last_error, "events": [], "notes": []}
