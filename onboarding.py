@@ -109,7 +109,7 @@ async def got_calendar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
 
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     context.user_data.clear()
-    await update.message.reply_text("Отменено. Начать заново: /start")
+    await update.message.reply_text("Отменено. Начать заново: /start или /reconnect")
     return ConversationHandler.END
 
 
