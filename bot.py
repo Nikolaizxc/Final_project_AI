@@ -1,12 +1,14 @@
 #над каждой функцией написана роль ии
 import os #токен бота
+import re
 import sys #вывод в консоль
 import uuid #айди записи в календаре
 import asyncio 
 import traceback #как и 1
 import numpy as np
 from difflib import SequenceMatcher #скалярное произведение 
-from zoneinfo import ZoneInfo 
+from zoneinfo import ZoneInfo
+from datetime import datetime, time, timedelta
 
 from dotenv import load_dotenv #токен
 from telegram import Update 
@@ -16,6 +18,7 @@ from telegram.ext import (ApplicationBuilder, CommandHandler, ContextTypes,
 from db import (init_db, get_user, save_message, set_message_status, save_result,
                 reserve_event, finish_event, drop_event, cleanup_stale_reservations,
                 log_error, find_event_candidates, apply_reschedule, mark_event_lost, delete_event_row,
+                get_active_events, delete_events_by_ids,
                 add_note_index, note_exists, archive_expired_notes, find_events_on_period, get_active_notes,
                 set_reputation, check_junk)
 #бд
@@ -27,20 +30,22 @@ from quality_reply import check
 from crypto import CryptoError
 #ошибка при несовпадении кода шифрования
 from guard import check_message
-from calendar_yandex import create_event, reschedule_event,del_event ,EventNotFound  # последнее это класс ошибки
+from calendar_yandex import create_event, reschedule_event,del_event ,EventNotFound, get_event_uids  # последнее это класс ошибки
 
 from onboarding import build_onboarding_handler #вынесено в отдельный файл тк писал его ии
 from settings import build_setconfig_handler
 from vision import extract_from_image
 from get_nodes import build_notes_handler
-from notes import append_note, note_hash, read_notes
+from notes import append_note, note_hash, read_notes, has_similar_note
 from note_mode import build_note_handler
 
 load_dotenv()
 TOKEN = os.getenv("TG_BOT_TOKEN")
 
 MIN_CONFIDENCE = 0.7     
-MIN_EMB_CONFIDENCE = 0.5
+MIN_EMB_CONFIDENCE = 0.65
+MIN_EMB_LEXICAL_SIM = 0.5
+MIN_EVENT_MATCH = 0.6
 MIN_QUALITY = 0.5       
 MAX_TRIES = 2           
 AI_TIMEOUT = 60          
@@ -77,11 +82,13 @@ def route(item: dict) -> str:
             return "clarify"
         return "reschedule"
     if t == "cancel":
-        if not item.get("date"):
+        if (not item.get("date")
+                or not ((item.get("subject") or "").strip()
+                        or (item.get("summary") or "").strip())):
             return "clarify"
         return "cancel"
  
-    if low or not item.get("date"):
+    if low or not item.get("date") or not (item.get("summary") or "").strip():
         return "clarify"
     return "save"
 
@@ -91,7 +98,106 @@ def _norm(s: str | None) -> str:
 
 
 def subject_sim(a: str | None, b: str | None) -> float:
-    return SequenceMatcher(None, _norm(a), _norm(b)).ratio()   
+    return SequenceMatcher(None, _norm(a), _norm(b)).ratio()
+
+
+def event_match_score(item: dict, event: dict) -> float:
+    """Сравнивает предмет и описание запроса с предметом и описанием события.
+
+    ИИ иногда кладёт название события в summary, а в subject пишет общее
+    «Занятие» — поэтому учитываем оба поля с обеих сторон.
+    """
+    query = [item.get("subject"), item.get("summary")]
+    target = [event.get("subject"), event.get("summary")]
+    scores = [
+        subject_sim(q, t)
+        for q in query if (q or "").strip()
+        for t in target if (t or "").strip()
+    ]
+    return max(scores, default=0.0)
+
+
+_STOPWORDS = {
+    "а", "без", "бы", "в", "во", "вот", "все", "вы", "где", "да", "для",
+    "до", "его", "ее", "если", "есть", "же", "за", "и", "из", "или", "им",
+    "их", "к", "как", "какая", "какие", "какой", "какое", "когда", "ко",
+    "кто", "ли", "мне", "мной", "мой", "моя", "мое", "мои", "мы", "на",
+    "над", "надо", "напомни", "не", "нет", "но", "ну", "о", "об", "он",
+    "она", "они", "от", "по", "под", "пожалуйста", "при", "про", "с",
+    "скажи", "со", "так", "те", "то", "у", "уже", "чего", "чей", "чья",
+    "что", "это", "я",
+}
+
+
+def _word_tokens(text: str | None) -> list[str]:
+    return re.findall(r"[a-zа-я0-9]+", _norm(text))
+
+
+def _meaningful_tokens(text: str | None) -> list[str]:
+    return [
+        t for t in _word_tokens(text)
+        if len(t) >= 2 and t not in _STOPWORDS
+    ]
+
+
+def _token_match(a: str, b: str) -> bool:
+    """Сравнение с учётом простых окончаний: история ~ истории."""
+    if a == b:
+        return True
+    if len(a) < 4 or len(b) < 4:
+        return False
+    prefix = 0
+    for x, y in zip(a, b):
+        if x != y:
+            break
+        prefix += 1
+    return prefix >= max(4, int(min(len(a), len(b)) * 0.6))
+
+
+def _lexical_score(query_tokens: list[str], text: str | None) -> float:
+    if not query_tokens:
+        return 0.0
+    text_tokens = _word_tokens(text)
+    matched = sum(
+        1 for qt in set(query_tokens)
+        if any(_token_match(qt, tt) for tt in text_tokens)
+    )
+    return matched / len(set(query_tokens))
+
+
+def find_relevant_events(telegram_id: int, query: str) -> list[dict]:
+    """Ищет активные события/дедлайны пользователя по словам вопроса."""
+    q_tokens = _meaningful_tokens(query)
+    if not q_tokens:
+        return []
+    scored = []
+    for event in get_active_events(telegram_id):
+        haystack = f"{event.get('subject') or ''} {event.get('summary') or ''}"
+        score = _lexical_score(q_tokens, haystack)
+        if score >= MIN_EVENT_MATCH:
+            scored.append((score, event))
+    if not scored:
+        return []
+    scored.sort(key=lambda x: (-x[0], x[1].get("date") or ""))
+    best = scored[0][0]
+    return [
+        event for score, event in scored
+        if score >= max(MIN_EVENT_MATCH, best - 0.05)
+    ]
+
+
+def format_events_answer(events: list[dict]) -> str:
+    lines = []
+    for event in events:
+        subject = event.get("subject") or "без предмета"
+        date = event.get("date") or ""
+        when = f"{date} в {event['time']}" if event.get("time") else date
+        summary = (event.get("summary") or "").strip()
+        line = f"📅 {subject} — {when}"
+        if summary and summary.casefold() not in subject.casefold():
+            line += f": {summary}"
+        lines.append(line)
+    return "\n".join(lines)
 
 
 #написано ии
@@ -180,7 +286,10 @@ async def extract_checked(text: str, tz: ZoneInfo, model) -> list[dict]:
     for i in items:
         i["attempt"] = 1
         i["original"] = text
-        if i["type"] != "junk":
+        # Для reschedule/cancel/question-date summary не обязателен и не
+        # попадает в календарь как новое описание. Иначе пустой summary
+        # от ИИ даёт quality_score = 0 и перенос/удаление ломается.
+        if i["type"] not in ("junk", "reschedule", "cancel", "question-date"):
             i["quality_score"] = check(text, [i.get("summary") or ""])
             if i["quality_score"] < MIN_QUALITY:
                 bad_quality = True
@@ -205,6 +314,8 @@ async def extract_checked(text: str, tz: ZoneInfo, model) -> list[dict]:
 async def save_to_calendar(user: dict, item: dict, message_id: int,
                            result_id: int) -> tuple[str, str]:
     uid = user["telegram_id"]
+    if not (item.get("summary") or "").strip():
+        return "Не могу записать событие в календарь без описания. Напиши, что это за событие или дедлайн.", "clarify"
     event_id = await asyncio.to_thread(reserve_event, uid, item, result_id)
     if event_id is None:
         return "Такое событие уже есть, дубликат не создаю.", "done"
@@ -230,7 +341,7 @@ async def save_to_calendar(user: dict, item: dict, message_id: int,
 async def do_reschedule(user: dict, item: dict, message_id: int) -> tuple[str, str]:
     uid = user["telegram_id"]
     cands = await asyncio.to_thread(find_event_candidates, uid, item["old_date"])
-    scored = sorted(((subject_sim(item["subject"], c["subject"]), c) for c in cands),
+    scored = sorted(((event_match_score(item, c), c) for c in cands),
                     key=lambda x: x[0], reverse=True)
     scored = [(s, c) for s, c in scored if s >= SUBJECT_MIN]
 
@@ -292,7 +403,7 @@ async def get_per_events(user, first_date: str, second_date: str) -> tuple[str, 
 async def cancel_event(user: dict, item: dict, message_id: int):
     uid = user["telegram_id"]
     cands = await asyncio.to_thread(find_event_candidates, uid, item["date"])
-    scored = sorted(((subject_sim(item["subject"], c["subject"]), c) for c in cands),
+    scored = sorted(((event_match_score(item, c), c) for c in cands),
                     key=lambda x: x[0], reverse=True)
     scored = [(s, c) for s, c in scored if s >= SUBJECT_MIN]
 
@@ -305,25 +416,84 @@ async def cancel_event(user: dict, item: dict, message_id: int):
     event = scored[0][1]
     #print(event["calendar_uid"], user)
     if not event["calendar_uid"]:
-        return "У этого события нет сохранённого идентификатора, перенести не могу.", "error"
+        return "У этого события нет сохранённого идентификатора, удалить не могу.", "error"
     try:                                          # сначала календарь, потом БД
         await asyncio.to_thread(del_event, user, event["calendar_uid"])
     except EventNotFound:
         await asyncio.to_thread(mark_event_lost, event["id"])
-        return "Этого события уже нет в календаре.", "error"
+        return "Этого события уже нет в календаре. Убрал его из активных.", "done"
     except CryptoError:
         await asyncio.to_thread(log_error, uid, message_id, "calendar", "CryptoError")
         return "Данные доступа повреждены. Выполни /reconnect.", "error"
     except Exception as e:
         await asyncio.to_thread(log_error, uid, message_id, "calendar", type(e).__name__)
         print(e)
-        return "Не смог перенести событие, попробуй позже.", "error"
+        return "Не смог удалить событие, попробуй позже.", "error"
 
     ok = await asyncio.to_thread(delete_event_row, event["id"],uid)
     if not ok:
-        await asyncio.to_thread(log_error, uid, message_id, "db", "apply_reschedule вернул False")
+        await asyncio.to_thread(log_error, uid, message_id, "db", "delete_event_row вернул False")
     return (f"Удалил «{event['subject'] or 'событие'}» "
             f"от {event['date']}"), "done"
+
+
+def _bare_uid(value: str | None) -> str:
+    value = (value or "").strip()
+    if value.endswith("@yandex.ru"):
+        return value[:-len("@yandex.ru")]
+    return value
+
+
+def _delete_missing_for_user(user: dict, user_events: list[dict]) -> int:
+    uid = user["telegram_id"]
+    calendar_uids = {_bare_uid(uid_) for uid_ in get_event_uids(user)}
+    missing_ids = [
+        event["id"] for event in user_events
+        if _bare_uid(event["calendar_uid"]) not in calendar_uids
+    ]
+    if not missing_ids:
+        return 0
+    return delete_events_by_ids(uid, missing_ids)
+
+
+def cleanup_missing_events() -> int:
+    """Удаляет активные события из БД, которых уже нет в календаре пользователя."""
+    by_user = {}
+    for event in get_active_events():
+        if not event.get("calendar_uid"):
+            continue
+        by_user.setdefault(event["telegram_id"], []).append(event)
+
+    total_deleted = 0
+    for uid, user_events in by_user.items():
+        user = get_user(uid)
+        if user is None:
+            continue
+        try:
+            total_deleted += _delete_missing_for_user(user, user_events)
+        except Exception as e:
+            log_error(uid, None, "calendar", f"cleanup: {type(e).__name__}")
+            print(f"Сверка с календарём не удалась для {uid}: {type(e).__name__}")
+    return total_deleted
+
+
+def seconds_until_next_midnight(now: datetime | None = None) -> float:
+    now = now or datetime.now().astimezone()
+    next_midnight = datetime.combine(
+        now.date() + timedelta(days=1), time.min, tzinfo=now.tzinfo
+    )
+    return max(0.0, (next_midnight - now).total_seconds())
+
+
+async def daily_cleanup_loop() -> None:
+    while True:
+        await asyncio.sleep(seconds_until_next_midnight())
+        try:
+            deleted = await asyncio.to_thread(cleanup_missing_events)
+            if deleted:
+                print(f"Удалено событий, которых нет в календаре: {deleted}")
+        except Exception:
+            traceback.print_exc()
 
 
 async def save_note(uid: int, message_id: int | None, subject: str | None,
@@ -332,15 +502,19 @@ async def save_note(uid: int, message_id: int | None, subject: str | None,
     h = note_hash(text)
     if await asyncio.to_thread(note_exists, uid, h):
         return "duplicate"                       # та же заметка уже есть
+    try:
+        emb = await asyncio.to_thread(embedd_document, text)
+    except Exception as e:
+        await asyncio.to_thread(log_error, uid, message_id, "create_embedding", type(e).__name__)
+        return "error"
+    # ИИ может сформулировать тот же факт с другой пунктуацией/регистром.
+    # Сравниваем не только точный хеш, но и похожие заметки.
+    if await asyncio.to_thread(has_similar_note, uid, text, emb):
+        return "duplicate"
     note_id = str(uuid.uuid4())
     try:
         await asyncio.to_thread(append_note, uid, note_id, subject, text)   # сначала файл
-        try:
-            emb = await asyncio.to_thread(embedd_document, text)
-            await asyncio.to_thread(add_note_index, uid, note_id, subject, valid_until, text,emb) # DataBese
-        except Exception as e:
-            await asyncio.to_thread(log_error, uid, message_id, "create_embedding", type(e).__name__)
-            return "error"
+        await asyncio.to_thread(add_note_index, uid, note_id, subject, valid_until, text, emb)
     except Exception as e:
         await asyncio.to_thread(log_error, uid, message_id, "notes", type(e).__name__)
         return "error"
@@ -373,7 +547,9 @@ async def search_for_emb(telegram_id: int, text: str, message_id):
         await asyncio.to_thread(log_error, telegram_id, message_id, "notes", type(e).__name__)
         return [None, "error"]
     emb = _to_unit(emb)
-    emb_holder = [None, 0]
+    text_by_id = {n["note_id"]: n for n in all_notes}
+    q_tokens = _meaningful_tokens(text)
+    best = None
     for note in act_notes:
         emb_try = note.get('embedding')
         if not emb_try:
@@ -390,15 +566,30 @@ async def search_for_emb(telegram_id: int, text: str, message_id):
             await asyncio.to_thread(log_error, telegram_id, message_id, "vector_error", "ValueError")
             return [None, "error"]
         try:
-            similarity = np.dot(emb_vec, emb)
+            similarity = float(np.dot(emb_vec, emb))
         except Exception as e:
             await asyncio.to_thread(log_error, telegram_id, message_id, "vector_error", type(e).__name__)
             return [None, "error"]
-        if similarity > MIN_EMB_CONFIDENCE:
-            print(similarity)
-            emb_holder = max(emb_holder, next(([x['text'], similarity] for x in all_notes if x['note_id'] == note["note_id"]), [None, 0]), key=lambda x:x[1])
-        
-    return emb_holder
+        note_data = text_by_id.get(note["note_id"])
+        note_text = note_data["text"] if note_data else ""
+        header = note_data.get("header", "") if note_data else ""
+        lexical = _lexical_score(
+            q_tokens,
+            f"{note_text} {note.get('subject') or ''} {header}",
+        )
+        accepted = (
+            similarity >= MIN_EMB_CONFIDENCE
+            or (lexical > 0 and similarity >= MIN_EMB_LEXICAL_SIM)
+        )
+        if not accepted:
+            continue
+        score = similarity + 0.1 * lexical
+        if best is None or score > best[0]:
+            best = (score, similarity, note_text or None)
+    if best is None or not best[2]:
+        return [None, 0]
+    print(best[1])
+    return [best[2], best[1]]
 
 
 #при нескольких сообщениях
@@ -424,8 +615,17 @@ async def process_item(user: dict, item: dict, message_id: int) -> tuple[str, st
         return (f"Не уверен, что это просто информация («{item.get('summary')}»). "
                 "Если это занятие или срок, напиши с датой и словами «пара» или «сдать»."), "clarify"
     if branch == "clarify":
+        if (item.get("type") in ("event", "deadline")
+                and not (item.get("summary") or "").strip()):
+            return "Не хватает описания события (summary). Напиши, что это за событие или дедлайн.", "clarify"
         return f"Не хватает данных («{item.get('summary')}»). Напиши с точной датой.", "clarify"
     if branch == "answer":
+        question = item.get('summary') or item.get('original') or ''
+        events = await asyncio.to_thread(
+            find_relevant_events, uid, question
+        )
+        if events:
+            return (f"вот ответ на твой вопрос:\n{format_events_answer(events)}", "done")
         res =  await search_for_emb(uid, item.get('summary'), message_id)
         if res[0]:
             return (f"вот ответ на твой вопрос: \n {res[0]}", "done")
@@ -438,7 +638,7 @@ async def process_item(user: dict, item: dict, message_id: int) -> tuple[str, st
             if new_res[0]:
                 return (f"вот ответ на твой вопрос: \n {new_res[0]}","done")
             else:
-                if isinstance(new_res[1], int):
+                if isinstance(new_res[1], (int, float)):
 
                     return (f"не нашел ничего подходящего", "clarify")
                 elif new_res[1] == "error":
@@ -450,10 +650,15 @@ async def process_item(user: dict, item: dict, message_id: int) -> tuple[str, st
     if branch == "question-date":
         return await get_per_events(user, item["first_date"], item["second_date"])
     if branch == "note":
-        result = await save_note(uid, message_id, item.get("subject"), item["original"])
+        # Для info-элементов ИИ уже разбивает сообщение на отдельные факты
+        # и указывает в summary, кому относится контакт/деталь. Сохраняем
+        # именно summary, иначе каждый info из одного сообщения дублирует
+        # весь исходный текст и RAG не различает факты между собой.
+        note_text = (item.get("summary") or "").strip() or item["original"]
+        result = await save_note(uid, message_id, item.get("subject"), note_text)
         title = item.get("subject") or "без предмета"
         if result == "saved":
-            return f"📝 Сохранил заметку ({title}): {item.get('summary')}", "done"
+            return f"📝 Сохранил заметку ({title}): {note_text}", "done"
         if result == "duplicate":
             return f"ℹ️ Такая заметка уже есть ({title}).", "done"
         return "⚠️ Не смог сохранить заметку.", "error"
@@ -575,6 +780,41 @@ async def whoami(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(f"Твой id: {update.effective_user.id}")
 
 
+async def clear_calendar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/clear_calendar — удалить из БД события пользователя, которых нет в календаре."""
+    uid = update.effective_user.id
+    user = await asyncio.to_thread(get_user, uid)
+    if user is None:
+        await update.message.reply_text("Сначала подключи календарь: /start")
+        return
+
+    events = await asyncio.to_thread(get_active_events, uid)
+    events = [event for event in events if event.get("calendar_uid")]
+    if not events:
+        await update.message.reply_text(
+            "В БД нет активных событий с привязкой к календарю — удалять нечего."
+        )
+        return
+
+    try:
+        deleted = await asyncio.to_thread(_delete_missing_for_user, user, events)
+    except Exception as e:
+        await asyncio.to_thread(
+            log_error, uid, None, "calendar", f"clear_calendar: {type(e).__name__}"
+        )
+        await update.message.reply_text("Не смог сверить события с календарём, попробуй позже.")
+        return
+
+    if deleted:
+        await update.message.reply_text(
+            f"Удалил из БД событий, которых нет в календаре: {deleted}."
+        )
+    else:
+        await update.message.reply_text(
+            "Всё совпадает: событий, которых нет в календаре, не найдено."
+        )
+
+
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Любая необработанная ошибка: в консоль, а пользователю короткий ответ."""
     traceback.print_exception(context.error, file=sys.stderr)
@@ -582,6 +822,20 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
         try:
             await update.effective_message.reply_text("⚠️ Внутренняя ошибка, попробуй ещё раз.")
         except Exception:
+            pass
+
+
+async def _post_init(application) -> None:
+    application.bot_data["cleanup_task"] = asyncio.create_task(daily_cleanup_loop())
+
+
+async def _post_shutdown(application) -> None:
+    task = application.bot_data.get("cleanup_task")
+    if task is not None:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
             pass
 
 
@@ -594,7 +848,14 @@ def main() -> None:
     if removed:
         print(f"Удалено зависших резервов: {removed}")
 
-    app = ApplicationBuilder().token(TOKEN).concurrent_updates(True).build()
+    app = (
+        ApplicationBuilder()
+        .token(TOKEN)
+        .concurrent_updates(True)
+        .post_init(_post_init)
+        .post_shutdown(_post_shutdown)
+        .build()
+    )
     print("start")
     app.bot_data["ai_sem"] = AI_SEM              # общий семафор для всех режимов
     app.add_handler(build_onboarding_handler())    
@@ -603,6 +864,7 @@ def main() -> None:
     app.add_handler(build_note_handler()) 
     app.add_handler(build_notes_handler())         
     app.add_handler(CommandHandler("whoami", whoami))
+    app.add_handler(CommandHandler("clear_calendar", clear_calendar))
     private = filters.ChatType.PRIVATE & filters.UpdateType.MESSAGE
     app.add_handler(MessageHandler((filters.TEXT| filters.PHOTO) & ~filters.COMMAND & private  , handle_message))
     app.add_handler(MessageHandler(~filters.TEXT & ~filters.COMMAND & private, handle_not_text))

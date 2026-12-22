@@ -23,6 +23,9 @@ def esc(s: str) -> str:
 #создание ics текста, несколько раз используется, вынес в отд функцию
 def create_ics(item, t_zne, id, lesson_timedelta):
     #print(id)
+    summary = (item.get("summary") or "").strip()
+    if not summary:
+        raise ValueError("summary обязателен для события в календаре")
     if item["time"]:
         parsed_date = datetime.strptime(item["date"], "%Y-%m-%d").date()
         parsed_time = datetime.strptime(item["time"], "%H:%M").time()
@@ -38,7 +41,7 @@ def create_ics(item, t_zne, id, lesson_timedelta):
             f"DTSTART;TZID={t_zne}:{t_start.strftime('%Y%m%dT%H%M%S')}\r\n"
             f"DTEND;TZID={t_zne}:{t_end.strftime('%Y%m%dT%H%M%S')}\r\n"
             f"SUMMARY:{item["subject"]}\r\n"
-            f"DESCRIPTION:{esc(item["summary"] if item["summary"] else item["original"])}\r\n"
+            f"DESCRIPTION:{esc(summary)}\r\n"
             "END:VEVENT\r\n"
             "END:VCALENDAR\r\n"
         )
@@ -52,10 +55,10 @@ def create_ics(item, t_zne, id, lesson_timedelta):
             "BEGIN:VEVENT\r\n"
             f"UID:{id}@yandex.ru\r\n"
             f"DTSTAMP:{datetime.now(ZoneInfo(t_zne)).strftime("%Y%m%dT%H%M%SZ")}\r\n"
-            f"DTSTART;VALUE=DATE:{datastart.strftime('%Y%m%d%H')}\r\n"
-            f"DTEND;VALUE=DATE:{dataend.strftime('%Y%m%d%H')}\r\n"
+            f"DTSTART;VALUE=DATE:{datastart.strftime('%Y%m%d')}\r\n"
+            f"DTEND;VALUE=DATE:{dataend.strftime('%Y%m%d')}\r\n"
             f"SUMMARY:{item["subject"]}\r\n"
-            f"DESCRIPTION:{esc(item["summary"] if item["summary"] else item["original"])}\r\n"
+            f"DESCRIPTION:{esc(summary)}\r\n"
             "END:VEVENT\r\n"
             "END:VCALENDAR\r\n"
         )
@@ -102,8 +105,10 @@ def create_event(user, item, id):
             raise RuntimeError(f"Рабочий календарь {user["calendar_name"]} не найден")
         
         event = target_cal.save_event(ical_data)
+        url = str(event.url)
 
-        print(f"Успешно создано! URL события: {event.url}")
+        print(f"Успешно создано! URL события: {url}")
+        return url
 
 
 
@@ -125,6 +130,33 @@ def reschedule_event(user, item, id):
         event = target_cal.save_event(ical_data)
         print(f"Успешно создано! URL события: {event.url}")
 
+#получить UID всех событий в рабочем календаре пользователя
+def get_event_uids(user) -> set[str]:
+    with caldav.get_davclient(url="https://caldav.yandex.ru", username=user["yandex_login"],password=decrypt_secret(user["yandex_password"]) ) as client:
+        principal = client.get_principal()
+        calendars = principal.get_calendars()
+        target_cal = next(
+            (
+                c for c in calendars
+                if c.name == user["calendar_name"]
+            ),
+            None,
+        )
+        if not target_cal:
+            raise RuntimeError(f"Рабочий календарь {user['calendar_name']} не найден")
+        uids = set()
+        for event in target_cal.get_events():
+            try:
+                uid = str(event.icalendar_component.get("UID") or "").strip()
+            except Exception:
+                continue
+            if uid.endswith("@yandex.ru"):
+                uid = uid[:-len("@yandex.ru")]
+            if uid:
+                uids.add(uid)
+        return uids
+
+
 #удаелние события
 def del_event(user, id):
     #print(user, id)
@@ -138,7 +170,12 @@ def del_event(user, id):
             ),
             None,
         )
-        target_cal.get_event_by_uid(f"{id}@yandex.ru").delete()
+        if not target_cal:
+            raise RuntimeError(f"Рабочий календарь {user['calendar_name']} не найден")
+        try:
+            target_cal.get_event_by_uid(f"{id}@yandex.ru").delete()
+        except caldav_error.NotFoundError as e:
+            raise EventNotFound(f"Событие {id} не найдено в календаре") from e
 
 
 #тесты 

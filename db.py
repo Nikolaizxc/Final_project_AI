@@ -192,18 +192,36 @@ def save_result(message_id: int, item: dict) -> int:
             return cur.lastrowid
 
 
+def _normalize_subject(subject: str | None) -> str:
+    """Нормализует предмет для проверки дубликатов: регистр и пробелы."""
+    return " ".join((subject or "").split()).casefold()
+
+
 def reserve_event(telegram_id: int, item: dict, result_id: int | None) -> int | None:
     """Резервирует место под событие. None, если такое уже есть (защита от дубликатов)."""
+    subject = _normalize_subject(item.get("subject"))
+    date = item["date"]
+    time_value = item.get("time") or ""
     with closing(get_connection()) as conn:
         with conn:
+            # SQLite UNIQUE сравнивает предмет с учётом регистра, поэтому
+            # проверяем совпадение в Python: «Английский язык» и
+            # «английский язык» — одно и то же событие.
+            rows = conn.execute(
+                "SELECT subject FROM events "
+                "WHERE telegram_id = ? AND date = ? AND time = ?",
+                (telegram_id, date, time_value),
+            ).fetchall()
+            if any(_normalize_subject(row["subject"]) == subject for row in rows):
+                return None
             cur = conn.execute(
                 """
                 INSERT INTO events (result_id, telegram_id, subject, date, time, summary)
                 VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(telegram_id, subject, date, time) DO NOTHING
                 """,
-                (result_id, telegram_id, item.get("subject") or "", item["date"],
-                 item.get("time") or "", item.get("summary")),
+                (result_id, telegram_id, subject, date,
+                 time_value, item.get("summary")),
             )
             if cur.rowcount == 0:
                 return None
@@ -385,6 +403,36 @@ def delete_event_row(event_id: int, telegram_id: int) -> bool:
                 (event_id, telegram_id),
             )
             return cur.rowcount > 0
+
+
+def get_active_events(telegram_id: int | None = None) -> list[dict]:
+    """Активные события для сверки с календарём (всех пользователей или одного)."""
+    with closing(get_connection()) as conn:
+        if telegram_id is None:
+            rows = conn.execute(
+                "SELECT * FROM events WHERE status = 'active' ORDER BY telegram_id, id"
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM events WHERE telegram_id = ? AND status = 'active' ORDER BY id",
+                (telegram_id,),
+            ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def delete_events_by_ids(telegram_id: int, event_ids: list[int]) -> int:
+    """Удаляет несколько активных событий пользователя. Возвращает число удалённых строк."""
+    if not event_ids:
+        return 0
+    placeholders = ",".join("?" for _ in event_ids)
+    with closing(get_connection()) as conn:
+        with conn:
+            cur = conn.execute(
+                f"DELETE FROM events WHERE telegram_id = ? AND status = 'active' "
+                f"AND id IN ({placeholders})",
+                (telegram_id, *event_ids),
+            )
+            return cur.rowcount
 
 
         

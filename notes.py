@@ -5,7 +5,8 @@ import threading
 from datetime import datetime
 import uuid
 import asyncio
-from embeddings import to_blob, embedd_document
+import numpy as np
+from embeddings import to_blob, embedd_document, from_blob
 from db import get_active_notes, add_note_index, note_exists, log_error
 
 
@@ -22,6 +23,68 @@ def note_path(telegram_id: int) -> str:
 
 def note_hash(text: str) -> str:
     return hashlib.sha256(text.strip().encode("utf-8")).hexdigest()
+
+
+_WORD_RE = re.compile(r"[a-zа-я0-9]+")
+_URL_RE = re.compile(r"https?://\S+")
+_EMAIL_RE = re.compile(r"[\w.+-]+@[\w.-]+\.\w+")
+MIN_SIMILAR_JACCARD = 0.6
+MIN_SIMILAR_EMBEDDING = 0.9
+
+
+def normalize_note_text(text: str | None) -> str:
+    """Приводит текст к виду для сравнения: регистр, ё, пунктуация, пробелы."""
+    value = (text or "").casefold().replace("ё", "е")
+    value = re.sub(r"[^\w\s]", " ", value)
+    return " ".join(value.split())
+
+
+def _note_refs(text: str) -> tuple[set[str], set[str]]:
+    """Ссылки и почты: если они различаются, заметки точно разные."""
+    low = (text or "").casefold()
+    return set(_URL_RE.findall(low)), set(_EMAIL_RE.findall(low))
+
+
+def notes_are_similar(a: str | None, b: str | None) -> bool:
+    """Похожи ли заметки по смыслу, несмотря на пунктуацию/мелкую переформулировку."""
+    na, nb = normalize_note_text(a), normalize_note_text(b)
+    if not na or not nb:
+        return False
+    if na == nb:
+        return True
+    if _note_refs(a or "") != _note_refs(b or ""):
+        return False
+    ta, tb = set(_WORD_RE.findall(na)), set(_WORD_RE.findall(nb))
+    if not ta or not tb:
+        return False
+    jaccard = len(ta & tb) / len(ta | tb)
+    return jaccard >= MIN_SIMILAR_JACCARD
+
+
+def has_similar_note(telegram_id: int, text: str, embedding=None) -> bool:
+    """Ищет среди активных заметок пользователя такую же или почти такую же."""
+    active = get_active_notes(telegram_id)
+    if not active:
+        return False
+    texts = {n["note_id"]: n["text"] for n in read_notes(telegram_id)}
+    for row in active:
+        existing = texts.get(row["note_id"])
+        if not existing or not notes_are_similar(text, existing):
+            continue
+        blob = row.get("embedding")
+        if embedding is not None and blob:
+            try:
+                vec = from_blob(blob)
+                if len(vec) == len(embedding):
+                    sim = float(np.dot(vec, np.asarray(embedding, dtype=np.float32)))
+                    # Слова похожи, но эмбеддинги далеки — это разные заметки.
+                    if sim >= MIN_SIMILAR_EMBEDDING:
+                        return True
+                    continue
+            except Exception:
+                pass
+        return True
+    return False
 
 
 def _escape(text: str) -> str:
@@ -91,6 +154,8 @@ async def save_note(uid: int, message_id: int | None, subject: str | None,
     note_id = str(uuid.uuid4())
     try:
         emb = await asyncio.to_thread(embedd_document, text)
+        if await asyncio.to_thread(has_similar_note, uid, text, emb):
+            return "duplicate"
         blob = to_blob(emb)
         await asyncio.to_thread(append_note, uid, note_id, subject, text)
         await asyncio.to_thread(add_note_index, uid, note_id, subject, valid_until, text, blob)
