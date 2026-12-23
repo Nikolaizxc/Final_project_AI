@@ -15,4 +15,4 @@ __pycache__/
 *.pptx
 *.pdf
 *.docx
-*.obsidian/
+.obsidian/
