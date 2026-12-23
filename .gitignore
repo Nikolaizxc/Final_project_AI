@@ -12,3 +12,7 @@ notes/
 __pycache__/
 *.pttx
 *.mp4
+*.pptx
+*.pdf
+*.docx
+*.obsidian/
