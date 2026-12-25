@@ -38,10 +38,15 @@ from vision import extract_from_image
 from get_nodes import build_notes_handler
 from notes import append_note, note_hash, read_notes, has_similar_note
 from note_mode import build_note_handler
+from telegram_access_ui import build_telegram_access_handlers
+from telegram.ext import ApplicationHandlerStop
+from agent.telegram_agent import ask_telegram_agent
+
+
 
 load_dotenv()
 TOKEN = os.getenv("TG_BOT_TOKEN")
-
+TG_AGENT_OWNER_ID = int(os.getenv("TG_AGENT_OWNER_ID", "0"))
 MIN_CONFIDENCE = 0.7     
 MIN_EMB_CONFIDENCE = 0.65
 MIN_EMB_LEXICAL_SIM = 0.5
@@ -814,6 +819,105 @@ async def clear_calendar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             "Всё совпадает: событий, которых нет в календаре, не найдено."
         )
 
+async def telegram_agent_start(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Включает режим Telegram-агента или сразу отправляет вопрос."""
+
+    if update.effective_user.id != TG_AGENT_OWNER_ID:
+        await update.message.reply_text("У вас нет доступа к агенту.")
+        return
+
+    # Если вопрос передан прямо в команде
+    if context.args:
+        question = " ".join(context.args)
+        context.user_data["telegram_agent_mode"] = False
+        await run_telegram_agent(update, question)
+        return
+
+    context.user_data["telegram_agent_mode"] = True
+
+    await update.message.reply_text(
+        "🤖 Режим Telegram-агента включён.\n\n"
+        "Отправь вопрос обычным сообщением.\n"
+        "Например: «Найди, что преподаватель писал про дедлайн».\n\n"
+        "Агент использует только разрешённые чаты.\n"
+        "Содержимое найденных сообщений передаётся Gemini "
+        "для анализа.\n\n"
+        "Для выхода: /telegram_agent_off"
+    )
+
+
+async def telegram_agent_stop(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Выключает режим Telegram-агента."""
+
+    if update.effective_user.id != TG_AGENT_OWNER_ID:
+        await update.message.reply_text("У вас нет доступа к агенту.")
+        return
+
+    context.user_data["telegram_agent_mode"] = False
+
+    await update.message.reply_text(
+        "Режим Telegram-агента выключен."
+    )
+
+
+async def run_telegram_agent(
+    update: Update,
+    question: str
+) -> None:
+    """Выполняет запрос к Telegram-агенту."""
+
+    status = await update.message.reply_text(
+        "🔎 Ищу информацию в разрешённых Telegram-чатах..."
+    )
+
+    try:
+        answer = await ask_telegram_agent(question)
+
+        await status.edit_text(
+            answer[:4000] if answer else "Агент не вернул ответ."
+        )
+
+    except ValueError as error:
+        await status.edit_text(f"Некорректный запрос: {error}")
+
+    except Exception as error:
+        print("Ошибка Telegram-агента:")
+        traceback.print_exception(error)
+
+        await status.edit_text(
+            "⚠️ Не удалось выполнить запрос к Telegram-агенту.\n"
+            f"Ошибка: {type(error).__name__}"
+        )
+
+
+async def handle_telegram_agent_message(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Перехватывает текст только в активном режиме агента."""
+
+    if update.effective_user.id != TG_AGENT_OWNER_ID:
+        return
+
+    if not context.user_data.get("telegram_agent_mode"):
+        return
+
+    question = (update.message.text or "").strip()
+
+    if not question:
+        return
+
+    await run_telegram_agent(update, question)
+
+    # Не передаём этот запрос обычному обработчику календаря и заметок.
+    raise ApplicationHandlerStop
+
 
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Любая необработанная ошибка: в консоль, а пользователю короткий ответ."""
@@ -862,12 +966,39 @@ def main() -> None:
     app.add_handler(build_setconfig_handler())   
 
     app.add_handler(build_note_handler()) 
-    app.add_handler(build_notes_handler())         
+    app.add_handler(build_notes_handler())       
+    for handler in build_telegram_access_handlers():
+        app.add_handler(handler)
+
     app.add_handler(CommandHandler("whoami", whoami))
     app.add_handler(CommandHandler("clear_calendar", clear_calendar))
+
+    app.add_handler(CommandHandler("telegram_agent", telegram_agent_start))
+    app.add_handler(CommandHandler("telegram_agent_off", telegram_agent_stop))
+
     private = filters.ChatType.PRIVATE & filters.UpdateType.MESSAGE
-    app.add_handler(MessageHandler((filters.TEXT| filters.PHOTO) & ~filters.COMMAND & private  , handle_message))
-    app.add_handler(MessageHandler(~filters.TEXT & ~filters.COMMAND & private, handle_not_text))
+
+    app.add_handler(
+        MessageHandler(
+            filters.TEXT & ~filters.COMMAND & private,
+            handle_telegram_agent_message
+        ),
+        group=-1
+    )
+
+    app.add_handler(
+        MessageHandler(
+            (filters.TEXT | filters.PHOTO) & ~filters.COMMAND & private,
+            handle_message
+        )
+    )
+
+    app.add_handler(
+        MessageHandler(
+            ~filters.TEXT & ~filters.COMMAND & private,
+            handle_not_text
+        )
+    )
     app.add_error_handler(on_error)
     app.run_polling()
 

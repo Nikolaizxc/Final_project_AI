@@ -178,17 +178,3 @@ def del_event(user, id):
             raise EventNotFound(f"Событие {id} не найдено в календаре") from e
 
 
-#тесты 
-if __name__ == "__main__":
-    import os
-    from dotenv import load_dotenv
-    load_dotenv()
-    YA_PASS = os.getenv("YA_PASSWD")
-    YA_LOG = os.getenv("YA_LOGIN")
-    
-    #print(check_yandex(YA_LOG, YA_PASS, "Учеба"))
-    #print(check_yandex(YA_LOG, YA_PASS, "Ext,f"))
-    #print(check_yandex("YA_LOG", "YA_PASS", "Ext,f"))
-    del_event(get_user(5438107051),"b2b60836-c6b3-4ea9-b172-7ec98e9d9a6f")
-    #reshleude(,"d2699ac2-65af-463d-800a-d447cbcd26b5", )
-    #create_event(get_user(5438107051),  {"type": "event", "subject": "история", "date": "2026-12-14", "time": "23:30","summary": "ТЕСТ через полночь", "confidence": 0.9})
