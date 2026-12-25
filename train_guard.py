@@ -72,7 +72,7 @@ def make_tfidf() -> FeatureUnion:
 
 def make_logreg() -> LogisticRegression:
     return LogisticRegression(
-        alpha=0.2,  # то же, что C=5 в старых версиях scikit-learn
+        C=0.2,  # то же, что C=5 в старых версиях scikit-learn
         max_iter=3000,
         class_weight="balanced",
         random_state=RANDOM_STATE,

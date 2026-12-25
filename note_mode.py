@@ -53,7 +53,7 @@ def extract_note_from_image(image: bytes, mime_type: str, caption: str,
                             tz=None, models: list[str] | None = None) -> dict:
     """Успех: {'ok': True, 'subject', 'text', 'valid_until', 'model'}.
     Неудача: {'ok': False, 'reason': ...}."""
-    models = models or VISION_MODELS
+    models = [VISION_MODELS["default"]]
     now = datetime.now(tz)
     prompt = (f"Сегодня {now:%Y-%m-%d}, {WEEKDAYS[now.weekday()]}.\n"
               f"Подпись пользователя: {caption or '(нет)'}\n"
