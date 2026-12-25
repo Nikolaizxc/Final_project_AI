@@ -6,7 +6,7 @@
 *.db
 tempCodeRunnerFile.py
 run_onb.py
-test.py
+test_dia.py
 
 notes/
 __pycache__/
@@ -16,3 +16,5 @@ __pycache__/
 *.pdf
 *.docx
 .obsidian/
+data/*.session
+data/*.session-journal
