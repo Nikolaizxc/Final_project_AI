@@ -25,6 +25,19 @@ MAX_TOOL_RESULT_LENGTH = 8000
 MAX_QUESTION_LENGTH = 3000
 MODEL_TIMEOUT = 25
 TOOL_TIMEOUT = 15
+DEFAULT_MESSAGE_LIMIT = 30
+MAX_MESSAGE_LIMIT = 100
+
+
+def _normalize_message_limit(value) -> int:
+    """Приводит лимит сообщений к диапазону 1..100."""
+
+    try:
+        limit = int(value)
+    except (TypeError, ValueError):
+        return DEFAULT_MESSAGE_LIMIT
+
+    return max(1, min(limit, MAX_MESSAGE_LIMIT))
 
 # Агенту доступны только эти инструменты.
 ALLOWED_TOOLS = {
@@ -274,7 +287,10 @@ async def _run_agent(session, question: str) -> str:
     return final_response.text or "Не удалось сформировать ответ."
 
 
-async def ask_telegram_agent(question: str) -> str:
+async def ask_telegram_agent(
+    question: str,
+    message_limit: int | None = None,
+) -> str:
     """
     Отправляет вопрос агенту.
 
@@ -296,6 +312,9 @@ async def ask_telegram_agent(question: str) -> str:
     server_env["PYTHONPATH"] = (
         str(BASE_DIR)
         + (os.pathsep + current_pythonpath if current_pythonpath else "")
+    )
+    server_env["TELEGRAM_MESSAGE_LIMIT"] = str(
+        _normalize_message_limit(message_limit)
     )
 
     server_params = StdioServerParameters(

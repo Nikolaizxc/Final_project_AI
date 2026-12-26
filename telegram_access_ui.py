@@ -172,16 +172,127 @@ def build_keyboard(dialogs: list, page: int):
     keyboard.append([
         InlineKeyboardButton(
             f"Разрешено: {selected_count}",
-            callback_data="tgaccess:refresh"
+            callback_data="tgaccess:allowed:0"
         )
     ])
     keyboard.append([
-    InlineKeyboardButton(
-        "✅ Готово",
-        callback_data="tgaccess:finish"
-    )
-])
+        InlineKeyboardButton(
+            "✅ Готово",
+            callback_data="tgaccess:finish"
+        )
+    ])
     return InlineKeyboardMarkup(keyboard)
+
+
+def build_allowed_keyboard(
+    allowed: list,
+    page: int,
+    can_go_back: bool = True
+):
+    start = page * PAGE_SIZE
+    end = start + PAGE_SIZE
+
+    page_chats = allowed[start:end]
+    keyboard = []
+
+    for chat in page_chats:
+        chat_id = chat["chat_id"]
+        title = chat["title"]
+
+        label = f"❌ {title}"
+
+        if len(label) > 55:
+            label = label[:52] + "..."
+
+        keyboard.append([
+            InlineKeyboardButton(
+                label,
+                callback_data=f"tgaccess:revoke:{chat_id}:{page}"
+            )
+        ])
+
+    navigation = []
+
+    if page > 0:
+        navigation.append(
+            InlineKeyboardButton(
+                "⬅️ Назад",
+                callback_data=f"tgaccess:allowed:{page - 1}"
+            )
+        )
+
+    if end < len(allowed):
+        navigation.append(
+            InlineKeyboardButton(
+                "Вперёд ➡️",
+                callback_data=f"tgaccess:allowed:{page + 1}"
+            )
+        )
+
+    if navigation:
+        keyboard.append(navigation)
+
+    if can_go_back:
+        keyboard.append([
+            InlineKeyboardButton(
+                "⬅️ К списку чатов",
+                callback_data="tgaccess:page:0"
+            )
+        ])
+
+    keyboard.append([
+        InlineKeyboardButton(
+            "✅ Готово",
+            callback_data="tgaccess:finish"
+        )
+    ])
+
+    return InlineKeyboardMarkup(keyboard)
+
+
+def build_allowed_text(allowed: list, page: int) -> str:
+    total_pages = max(
+        1,
+        (len(allowed) + PAGE_SIZE - 1) // PAGE_SIZE
+    )
+
+    if not allowed:
+        return (
+            "🔐 Разрешённые Telegram-чаты\n\n"
+            "Разрешённых чатов пока нет.\n\n"
+            "Вернись к списку чатов и отметь нужные."
+        )
+
+    return (
+        "🔐 Разрешённые Telegram-чаты\n\n"
+        "Нажми на чат, чтобы запретить агенту "
+        "читать его историю.\n\n"
+        f"Страница: {page + 1}/{total_pages}\n"
+        f"Всего разрешено: {len(allowed)}"
+    )
+
+
+async def edit_allowed_page(
+    query,
+    page: int,
+    can_go_back: bool = True
+):
+    allowed = await asyncio.to_thread(get_allowed_chats)
+
+    total_pages = max(
+        1,
+        (len(allowed) + PAGE_SIZE - 1) // PAGE_SIZE
+    )
+    page = max(0, min(page, total_pages - 1))
+
+    await query.edit_message_text(
+        build_allowed_text(allowed, page),
+        reply_markup=build_allowed_keyboard(
+            allowed,
+            page,
+            can_go_back=can_go_back
+        )
+    )
 
 
 def build_text(dialogs: list, page: int) -> str:
@@ -218,6 +329,17 @@ async def show_dialogs(
 
     try:
         dialogs = await telegram.list_dialogs(limit=100)
+
+        allowed_ids = {
+            chat["chat_id"]
+            for chat in get_allowed_chats()
+        }
+
+        # Разрешённые чаты показываем первыми, остальные — в исходном порядке.
+        dialogs = sorted(
+            dialogs,
+            key=lambda dialog: dialog["chat_id"] not in allowed_ids
+        )
 
         context.user_data[DIALOGS_KEY] = dialogs
 
@@ -259,15 +381,54 @@ async def handle_access_callback(
 
     dialogs = context.user_data.get(DIALOGS_KEY)
 
+    data = query.data.split(":")
+    action = data[1] if len(data) > 1 else ""
+
+    if action == "allowed":
+        page = int(data[2]) if len(data) > 2 else 0
+        await query.answer()
+        await edit_allowed_page(
+            query,
+            page,
+            can_go_back=dialogs is not None
+        )
+        return
+
+    if action == "revoke":
+        chat_id = int(data[2])
+        page = int(data[3]) if len(data) > 3 else 0
+
+        allowed = await asyncio.to_thread(get_allowed_chats)
+        title = next(
+            (
+                chat["title"]
+                for chat in allowed
+                if chat["chat_id"] == chat_id
+            ),
+            str(chat_id)
+        )
+
+        revoked = await asyncio.to_thread(revoke_chat, chat_id)
+
+        if revoked:
+            message = f"Доступ отозван: {title}"
+        else:
+            message = "Чат уже не в списке разрешённых"
+
+        await query.answer(message)
+        await edit_allowed_page(
+            query,
+            page,
+            can_go_back=dialogs is not None
+        )
+        return
+
     if dialogs is None:
         await query.answer(
             "Список устарел. Выполни /telegram_chats",
             show_alert=True
         )
         return
-
-    data = query.data.split(":")
-    action = data[1]
 
     if action == "toggle":
         index = int(data[2])

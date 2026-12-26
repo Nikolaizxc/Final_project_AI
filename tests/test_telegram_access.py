@@ -289,6 +289,43 @@ async def test_show_dialogs_success(monkeypatch, access_db):
     assert fake.disconnect_calls == 1
 
 
+async def test_show_dialogs_puts_allowed_chats_first(monkeypatch, access_db):
+    monkeypatch.setattr(ui, "OWNER_ID", 100)
+    access_db.allow_chat(4, "Разрешённый 4")
+    access_db.allow_chat(2, "Разрешённый 2")
+    dialogs = [
+        {
+            "chat_id": i,
+            "title": f"Чат {i}",
+            "type": "user",
+            "is_group": False,
+            "is_channel": False,
+        }
+        for i in range(1, 7)
+    ]
+    fake = FakeTelegramClient(dialogs=dialogs)
+    monkeypatch.setattr(ui, "TelegramUserClient", lambda: fake)
+
+    message = FakeMessage()
+    update = FakeUpdate(100, message=message)
+    context = make_context()
+
+    await ui.show_dialogs(update, context)
+
+    stored = context.user_data[ui.DIALOGS_KEY]
+    assert [chat["chat_id"] for chat in stored] == [2, 4, 1, 3, 5, 6]
+
+    markup = message.statuses[-1].edits[-1][1]["reply_markup"]
+    labels = [
+        button.text
+        for row in markup.inline_keyboard
+        for button in row
+    ]
+    assert labels[0] == "☑ Чат 2"
+    assert labels[1] == "☑ Чат 4"
+    assert labels[2] == "☐ Чат 1"
+
+
 def test_build_keyboard_marks_allowed_and_navigation(access_db):
     access_db.allow_chat(2, "B")
     dialogs = [
@@ -302,6 +339,7 @@ def test_build_keyboard_marks_allowed_and_navigation(access_db):
 
     assert "☑ Чат 2" in by_text
     assert "☐ Чат 1" in by_text
+    assert by_text["Разрешено: 1"].callback_data == "tgaccess:allowed:0"
     assert any(button.callback_data == "tgaccess:page:1" for button in buttons)
     assert not any(button.callback_data == "tgaccess:page:-1" for button in buttons)
 
@@ -337,3 +375,78 @@ async def test_handle_access_callback_finish(monkeypatch, access_db):
 
     assert query.answers[-1][0] == "Настройки сохранены"
     assert "Настройки доступа сохранены" in query.edits[-1][0]
+
+
+def test_build_allowed_keyboard_shows_revoke_buttons_and_navigation():
+    allowed = [
+        {"chat_id": i, "title": f"Чат {i}"}
+        for i in range(1, 11)
+    ]
+
+    markup = ui.build_allowed_keyboard(allowed, page=0)
+    buttons = [button for row in markup.inline_keyboard for button in row]
+    callbacks = {button.callback_data for button in buttons}
+
+    assert "tgaccess:revoke:1:0" in callbacks
+    assert "tgaccess:allowed:1" in callbacks
+    assert "tgaccess:page:0" in callbacks
+    assert "tgaccess:allowed:-1" not in callbacks
+    assert all(not button.text.startswith("❌ Чат 9") for button in buttons)
+
+
+async def test_handle_access_callback_opens_allowed_list(monkeypatch, access_db):
+    monkeypatch.setattr(ui, "OWNER_ID", 100)
+    access_db.allow_chat(777, "Разрешённый чат")
+    message = FakeMessage()
+    query = FakeCallbackQuery("tgaccess:allowed:0", message)
+    update = FakeUpdate(100, message=message, callback_query=query)
+    context = make_context(user_data={ui.DIALOGS_KEY: []})
+
+    await ui.handle_access_callback(update, context)
+
+    assert query.answers[-1][0] is None
+    text, kwargs = query.edits[-1]
+    assert "Разрешённые Telegram-чаты" in text
+    assert "Всего разрешено: 1" in text
+
+    buttons = [
+        button
+        for row in kwargs["reply_markup"].inline_keyboard
+        for button in row
+    ]
+    revoke = [
+        button for button in buttons
+        if button.callback_data == "tgaccess:revoke:777:0"
+    ]
+    assert len(revoke) == 1
+    assert "Разрешённый чат" in revoke[0].text
+
+
+async def test_handle_access_callback_revokes_from_allowed_list(
+    monkeypatch,
+    access_db,
+):
+    monkeypatch.setattr(ui, "OWNER_ID", 100)
+    access_db.allow_chat(777, "Разрешённый чат")
+    message = FakeMessage()
+    query = FakeCallbackQuery("tgaccess:revoke:777:0", message)
+    update = FakeUpdate(100, message=message, callback_query=query)
+    context = make_context(user_data={ui.DIALOGS_KEY: []})
+
+    await ui.handle_access_callback(update, context)
+
+    assert access_db.is_chat_allowed(777) is False
+    assert "Доступ отозван" in query.answers[-1][0]
+    text, kwargs = query.edits[-1]
+    assert "Разрешённых чатов пока нет" in text
+
+    buttons = [
+        button
+        for row in kwargs["reply_markup"].inline_keyboard
+        for button in row
+    ]
+    assert not any(
+        button.callback_data.startswith("tgaccess:revoke:")
+        for button in buttons
+    )
+    assert any(button.callback_data == "tgaccess:page:0" for button in buttons)

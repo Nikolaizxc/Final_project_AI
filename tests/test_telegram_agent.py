@@ -290,3 +290,56 @@ async def test_run_agent_uses_fallback_after_tool_limit(monkeypatch):
 async def test_ask_telegram_agent_validates_question(question):
     with pytest.raises(ValueError, match="вопрос|Вопрос"):
         await ta.ask_telegram_agent(question)
+
+
+@pytest.mark.parametrize("value, expected", [
+    (None, 30),
+    ("40", 40),
+    (0, 1),
+    (500, 100),
+    ("abc", 30),
+])
+def test_normalize_message_limit(value, expected):
+    assert ta._normalize_message_limit(value) == expected
+
+
+class AsyncContextManager:
+    def __init__(self, value):
+        self.value = value
+
+    async def __aenter__(self):
+        return self.value
+
+    async def __aexit__(self, *args):
+        return False
+
+
+class FakeAgentSession:
+    async def initialize(self):
+        pass
+
+
+async def test_ask_telegram_agent_passes_message_limit_to_mcp_env(monkeypatch):
+    captured = []
+
+    def fake_stdio_client(params):
+        captured.append(params)
+        return AsyncContextManager(("read", "write"))
+
+    monkeypatch.setattr(ta, "stdio_client", fake_stdio_client)
+    monkeypatch.setattr(
+        ta,
+        "ClientSession",
+        lambda read, write: AsyncContextManager(FakeAgentSession()),
+    )
+
+    async def fake_run_agent(session, question):
+        return "ответ"
+
+    monkeypatch.setattr(ta, "_run_agent", fake_run_agent)
+
+    result = await ta.ask_telegram_agent("вопрос", message_limit=45)
+
+    assert result == "ответ"
+    assert len(captured) == 1
+    assert captured[0].env["TELEGRAM_MESSAGE_LIMIT"] == "45"

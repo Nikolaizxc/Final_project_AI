@@ -68,6 +68,33 @@ async def test_get_chat_history_delegates_to_telegram_client(monkeypatch):
     assert result == [{"message_id": 1, "text": "hi"}]
 
 
+async def test_get_chat_history_respects_configured_limit(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_MESSAGE_LIMIT", "4")
+    fake_telegram = SimpleNamespace(
+        get_chat_history=AsyncMock(return_value=[])
+    )
+    monkeypatch.setattr(server, "telegram", fake_telegram)
+
+    await server.get_chat_history(chat_id=10, limit=100)
+
+    fake_telegram.get_chat_history.assert_awaited_once_with(10, 4)
+
+
+async def test_get_chat_history_falls_back_for_invalid_limit(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_MESSAGE_LIMIT", "not-a-number")
+    fake_telegram = SimpleNamespace(
+        get_chat_history=AsyncMock(return_value=[])
+    )
+    monkeypatch.setattr(server, "telegram", fake_telegram)
+
+    await server.get_chat_history(chat_id=10, limit=500)
+
+    fake_telegram.get_chat_history.assert_awaited_once_with(
+        10,
+        server.DEFAULT_MESSAGE_LIMIT,
+    )
+
+
 async def test_search_allowed_messages_delegates_to_telegram_client(monkeypatch):
     fake_telegram = SimpleNamespace(
         search_allowed_messages=AsyncMock(return_value=[{"message_id": 2, "text": "test"}])
@@ -78,6 +105,29 @@ async def test_search_allowed_messages_delegates_to_telegram_client(monkeypatch)
 
     fake_telegram.search_allowed_messages.assert_awaited_once_with("test", 7)
     assert result == [{"message_id": 2, "text": "test"}]
+
+
+async def test_search_allowed_messages_respects_configured_limit(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_MESSAGE_LIMIT", "3")
+    fake_telegram = SimpleNamespace(
+        search_allowed_messages=AsyncMock(return_value=[])
+    )
+    monkeypatch.setattr(server, "telegram", fake_telegram)
+
+    await server.search_allowed_messages(query="test", limit=50)
+
+    fake_telegram.search_allowed_messages.assert_awaited_once_with("test", 3)
+
+
+def test_configured_message_limit_clamps_value(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_MESSAGE_LIMIT", "0")
+    assert server._configured_message_limit() == 1
+
+    monkeypatch.setenv("TELEGRAM_MESSAGE_LIMIT", "999")
+    assert server._configured_message_limit() == 100
+
+    monkeypatch.delenv("TELEGRAM_MESSAGE_LIMIT", raising=False)
+    assert server._configured_message_limit() == 30
 
 
 async def test_mcp_tools_registered():

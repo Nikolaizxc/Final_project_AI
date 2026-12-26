@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS users (
     created_at       TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at       TEXT NOT NULL DEFAULT (datetime('now')),
     event_minutes    INTEGER NOT NULL DEFAULT 90,
+    telegram_history_limit INTEGER NOT NULL DEFAULT 30,
     account_rep      INTEGER NOT NULL DEFAULT 10000,
     "junk_window"	INTEGER NOT NULL DEFAULT 0,
 	"window_n"	INTEGER NOT NULL DEFAULT 0
@@ -127,6 +128,17 @@ def init_db() -> None:
     with closing(get_connection()) as conn:
         conn.execute("PRAGMA journal_mode = WAL")   # удобнее при нескольких потоках
         conn.executescript(SCHEMA)
+
+        # Миграция для старых БД: добавляем колонку, если её ещё нет.
+        user_columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(users)")
+        }
+        if "telegram_history_limit" not in user_columns:
+            conn.execute(
+                "ALTER TABLE users ADD COLUMN telegram_history_limit "
+                "INTEGER NOT NULL DEFAULT 30"
+            )
+
         conn.commit()
 
 
@@ -474,13 +486,19 @@ def mark_event_lost(event_id: int) -> None:
             )
 
 
-def update_user_settings(telegram_id: int, timezone: str, event_minutes: int) -> bool:
+def update_user_settings(
+    telegram_id: int,
+    timezone: str,
+    event_minutes: int,
+    telegram_history_limit: int,
+) -> bool:
     with closing(get_connection()) as conn:
         with conn:
             cur = conn.execute(
                 "UPDATE users SET timezone = ?, event_minutes = ?, "
+                "telegram_history_limit = ?, "
                 "updated_at = datetime('now') WHERE telegram_id = ?",
-                (timezone, event_minutes, telegram_id),
+                (timezone, event_minutes, telegram_history_limit, telegram_id),
             )
             return cur.rowcount > 0
 

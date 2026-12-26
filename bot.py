@@ -54,6 +54,7 @@ MIN_EVENT_MATCH = 0.6
 MIN_QUALITY = 0.5       
 MAX_TRIES = 2           
 AI_TIMEOUT = 60          
+DEFAULT_TELEGRAM_MESSAGE_LIMIT = 30
 SUBJECT_MIN = 0.6       
 AMBIGUITY = 0.1          
 
@@ -877,7 +878,22 @@ async def run_telegram_agent(
     )
 
     try:
-        answer = await ask_telegram_agent(question)
+        user = await asyncio.to_thread(
+            get_user,
+            update.effective_user.id
+        )
+        message_limit = (
+            user.get(
+                "telegram_history_limit",
+                DEFAULT_TELEGRAM_MESSAGE_LIMIT,
+            )
+            if user else DEFAULT_TELEGRAM_MESSAGE_LIMIT
+        )
+
+        answer = await ask_telegram_agent(
+            question,
+            message_limit=message_limit,
+        )
 
         await status.edit_text(
             answer[:4000] if answer else "Агент не вернул ответ."

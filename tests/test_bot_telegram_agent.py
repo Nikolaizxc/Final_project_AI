@@ -105,16 +105,38 @@ async def test_telegram_agent_stop_denied_for_non_owner(monkeypatch):
 
 async def test_run_telegram_agent_truncates_answer(monkeypatch):
     answer = "A" * 5000
-    monkeypatch.setattr(bot, "ask_telegram_agent", AsyncMock(return_value=answer))
+    monkeypatch.setattr(bot, "get_user", lambda uid: None)
+    ask = AsyncMock(return_value=answer)
+    monkeypatch.setattr(bot, "ask_telegram_agent", ask)
     update = FakeUpdate(100, "вопрос")
 
     await bot.run_telegram_agent(update, "вопрос")
 
     status = update.message.statuses[-1]
     assert status.edits == ["A" * 4000]
+    ask.assert_awaited_once_with(
+        "вопрос",
+        message_limit=bot.DEFAULT_TELEGRAM_MESSAGE_LIMIT,
+    )
+
+
+async def test_run_telegram_agent_uses_user_message_limit(monkeypatch):
+    monkeypatch.setattr(
+        bot,
+        "get_user",
+        lambda uid: {"telegram_history_limit": 55},
+    )
+    ask = AsyncMock(return_value="ответ")
+    monkeypatch.setattr(bot, "ask_telegram_agent", ask)
+    update = FakeUpdate(100, "вопрос")
+
+    await bot.run_telegram_agent(update, "вопрос")
+
+    ask.assert_awaited_once_with("вопрос", message_limit=55)
 
 
 async def test_run_telegram_agent_handles_value_error(monkeypatch):
+    monkeypatch.setattr(bot, "get_user", lambda uid: None)
     monkeypatch.setattr(
         bot,
         "ask_telegram_agent",
@@ -129,6 +151,7 @@ async def test_run_telegram_agent_handles_value_error(monkeypatch):
 
 
 async def test_run_telegram_agent_handles_unexpected_error(monkeypatch):
+    monkeypatch.setattr(bot, "get_user", lambda uid: None)
     monkeypatch.setattr(
         bot,
         "ask_telegram_agent",

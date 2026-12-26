@@ -232,7 +232,11 @@ async def test_setconfig_starts_configuration(monkeypatch):
     monkeypatch.setattr(
         settings,
         "get_user",
-        lambda uid: {"timezone": "Europe/Moscow", "event_minutes": 90},
+        lambda uid: {
+            "timezone": "Europe/Moscow",
+            "event_minutes": 90,
+            "telegram_history_limit": 40,
+        },
     )
     message = FakeMessage("/setconfig")
     update = FakeUpdate(10, message=message)
@@ -244,8 +248,24 @@ async def test_setconfig_starts_configuration(monkeypatch):
     assert context.user_data["cfg_old"] == {
         "tz": "Europe/Moscow",
         "minutes": 90,
+        "messages": 40,
     }
     assert "спб +0" in message.replies[0]
+
+
+async def test_setconfig_uses_default_message_limit(monkeypatch):
+    monkeypatch.setattr(
+        settings,
+        "get_user",
+        lambda uid: {"timezone": "Europe/Moscow", "event_minutes": 90},
+    )
+    message = FakeMessage("/setconfig")
+    update = FakeUpdate(10, message=message)
+    context = make_context()
+
+    await settings.setconfig(update, context)
+
+    assert context.user_data["cfg_old"]["messages"] == settings.DEFAULT_MESSAGES
 
 
 @pytest.mark.parametrize("text, expected_tz", [
@@ -258,7 +278,7 @@ async def test_got_timezone_valid(text, expected_tz):
     message = FakeMessage(text)
     update = FakeUpdate(10, message=message)
     context = make_context({
-        "cfg_old": {"tz": "Europe/Moscow", "minutes": 90},
+        "cfg_old": {"tz": "Europe/Moscow", "minutes": 90, "messages": 30},
     })
 
     result = await settings.got_timezone(update, context)
@@ -273,7 +293,7 @@ async def test_got_timezone_invalid(text):
     message = FakeMessage(text)
     update = FakeUpdate(10, message=message)
     context = make_context({
-        "cfg_old": {"tz": "Europe/Moscow", "minutes": 90},
+        "cfg_old": {"tz": "Europe/Moscow", "minutes": 90, "messages": 30},
     })
 
     result = await settings.got_timezone(update, context)
@@ -283,46 +303,41 @@ async def test_got_timezone_invalid(text):
     assert "Не знаю такого пояса" in message.replies[-1]
 
 
-async def test_got_minutes_saves_settings(monkeypatch):
-    calls = []
+async def test_got_minutes_stores_and_asks_messages(monkeypatch):
+    called = []
     monkeypatch.setattr(
         settings,
         "update_user_settings",
-        lambda uid, tz, minutes: (calls.append((uid, tz, minutes)) or True),
+        lambda *args: called.append(args) or True,
     )
     message = FakeMessage("60")
     update = FakeUpdate(10, message=message)
     context = make_context({
-        "cfg_old": {"tz": "Europe/Moscow", "minutes": 90},
+        "cfg_old": {"tz": "Europe/Moscow", "minutes": 90, "messages": 30},
         "cfg_tz": "Asia/Krasnoyarsk",
     })
 
     result = await settings.got_minutes(update, context)
 
-    assert result == ConversationHandler.END
-    assert calls == [(10, "Asia/Krasnoyarsk", 60)]
-    assert context.user_data == {}
-    assert "Сохранено" in message.replies[-1]
+    assert result == settings.MESSAGES_STATE
+    assert context.user_data["cfg_minutes"] == 60
+    assert called == []
+    assert "Сколько последних сообщений" in message.replies[-1]
+    assert "30" in message.replies[-1]
 
 
-async def test_got_minutes_keeps_old_value_with_dot(monkeypatch):
-    calls = []
-    monkeypatch.setattr(
-        settings,
-        "update_user_settings",
-        lambda uid, tz, minutes: (calls.append((uid, tz, minutes)) or True),
-    )
+async def test_got_minutes_keeps_old_value_with_dot():
     message = FakeMessage(".")
     update = FakeUpdate(10, message=message)
     context = make_context({
-        "cfg_old": {"tz": "Europe/Moscow", "minutes": 90},
+        "cfg_old": {"tz": "Europe/Moscow", "minutes": 90, "messages": 30},
         "cfg_tz": "Europe/Moscow",
     })
 
     result = await settings.got_minutes(update, context)
 
-    assert result == ConversationHandler.END
-    assert calls == [(10, "Europe/Moscow", 90)]
+    assert result == settings.MESSAGES_STATE
+    assert context.user_data["cfg_minutes"] == 90
 
 
 @pytest.mark.parametrize("text", ["14", "481", "abc", "", "-5"])
@@ -336,7 +351,7 @@ async def test_got_minutes_invalid(monkeypatch, text):
     message = FakeMessage(text)
     update = FakeUpdate(10, message=message)
     context = make_context({
-        "cfg_old": {"tz": "Europe/Moscow", "minutes": 90},
+        "cfg_old": {"tz": "Europe/Moscow", "minutes": 90, "messages": 30},
         "cfg_tz": "Europe/Moscow",
     })
 
@@ -347,16 +362,89 @@ async def test_got_minutes_invalid(monkeypatch, text):
     assert "Нужно целое число" in message.replies[-1]
 
 
-async def test_got_minutes_handles_save_failure(monkeypatch):
-    monkeypatch.setattr(settings, "update_user_settings", lambda *args: False)
-    message = FakeMessage("60")
+async def test_got_messages_saves_settings(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        settings,
+        "update_user_settings",
+        lambda uid, tz, minutes, messages: (
+            calls.append((uid, tz, minutes, messages)) or True
+        ),
+    )
+    message = FakeMessage("50")
     update = FakeUpdate(10, message=message)
     context = make_context({
-        "cfg_old": {"tz": "Europe/Moscow", "minutes": 90},
-        "cfg_tz": "Europe/Moscow",
+        "cfg_old": {"tz": "Europe/Moscow", "minutes": 90, "messages": 30},
+        "cfg_tz": "Asia/Krasnoyarsk",
+        "cfg_minutes": 60,
     })
 
-    result = await settings.got_minutes(update, context)
+    result = await settings.got_messages(update, context)
+
+    assert result == ConversationHandler.END
+    assert calls == [(10, "Asia/Krasnoyarsk", 60, 50)]
+    assert context.user_data == {}
+    assert "Сохранено" in message.replies[-1]
+    assert "50" in message.replies[-1]
+
+
+async def test_got_messages_keeps_old_value_with_dot(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        settings,
+        "update_user_settings",
+        lambda uid, tz, minutes, messages: (
+            calls.append((uid, tz, minutes, messages)) or True
+        ),
+    )
+    message = FakeMessage(".")
+    update = FakeUpdate(10, message=message)
+    context = make_context({
+        "cfg_old": {"tz": "Europe/Moscow", "minutes": 90, "messages": 30},
+        "cfg_tz": "Europe/Moscow",
+        "cfg_minutes": 60,
+    })
+
+    result = await settings.got_messages(update, context)
+
+    assert result == ConversationHandler.END
+    assert calls == [(10, "Europe/Moscow", 60, 30)]
+
+
+@pytest.mark.parametrize("text", ["0", "101", "abc", "", "-1"])
+async def test_got_messages_invalid(monkeypatch, text):
+    called = []
+    monkeypatch.setattr(
+        settings,
+        "update_user_settings",
+        lambda *args: called.append(args) or True,
+    )
+    message = FakeMessage(text)
+    update = FakeUpdate(10, message=message)
+    context = make_context({
+        "cfg_old": {"tz": "Europe/Moscow", "minutes": 90, "messages": 30},
+        "cfg_tz": "Europe/Moscow",
+        "cfg_minutes": 60,
+    })
+
+    result = await settings.got_messages(update, context)
+
+    assert result == settings.MESSAGES_STATE
+    assert called == []
+    assert "Нужно целое число" in message.replies[-1]
+
+
+async def test_got_messages_handles_save_failure(monkeypatch):
+    monkeypatch.setattr(settings, "update_user_settings", lambda *args: False)
+    message = FakeMessage("45")
+    update = FakeUpdate(10, message=message)
+    context = make_context({
+        "cfg_old": {"tz": "Europe/Moscow", "minutes": 90, "messages": 30},
+        "cfg_tz": "Europe/Moscow",
+        "cfg_minutes": 60,
+    })
+
+    result = await settings.got_messages(update, context)
 
     assert result == ConversationHandler.END
     assert "Не удалось сохранить" in message.replies[-1]
@@ -366,8 +454,9 @@ async def test_settings_cancel_clears_state():
     message = FakeMessage("/cancel")
     update = FakeUpdate(10, message=message)
     context = make_context({
-        "cfg_old": {"tz": "Europe/Moscow", "minutes": 90},
+        "cfg_old": {"tz": "Europe/Moscow", "minutes": 90, "messages": 30},
         "cfg_tz": "Europe/Moscow",
+        "cfg_minutes": 60,
     })
 
     result = await settings.cancel(update, context)
@@ -382,3 +471,8 @@ def test_build_setconfig_handler():
 
     assert isinstance(handler, ConversationHandler)
     assert set(handler.entry_points[0].commands) == {"setconfig"}
+    assert set(handler.states) == {
+        settings.TZ_STATE,
+        settings.MINUTES_STATE,
+        settings.MESSAGES_STATE,
+    }
