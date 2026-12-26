@@ -47,6 +47,7 @@ def test_get_status_reports_online():
 def test_allowed_chats_and_access_tools_use_access_db(access_db):
     access_db.allow_chat(10, "Учёба")
     access_db.allow_chat(20, "Друзья")
+    access_db.allow_topic(30, 42, "вопросы", "Форум")
 
     chats = server.list_allowed_chats()
     ids = {chat["chat_id"] for chat in chats}
@@ -54,6 +55,26 @@ def test_allowed_chats_and_access_tools_use_access_db(access_db):
     assert ids == {10, 20}
     assert server.check_chat_access(10) == {"chat_id": 10, "allowed": True}
     assert server.check_chat_access(999) == {"chat_id": 999, "allowed": False}
+
+    topics = server.list_allowed_topics()
+    assert len(topics) == 1
+    assert topics[0]["chat_id"] == 30
+    assert topics[0]["topic_id"] == 42
+    assert topics[0]["title"] == "вопросы"
+    assert server.check_chat_access(30) == {
+        "chat_id": 30,
+        "allowed": False,
+    }
+    assert server.check_chat_access(30, topic_id=42) == {
+        "chat_id": 30,
+        "topic_id": 42,
+        "allowed": True,
+    }
+    assert server.check_chat_access(30, topic_id=43) == {
+        "chat_id": 30,
+        "topic_id": 43,
+        "allowed": False,
+    }
 
 
 async def test_get_chat_history_delegates_to_telegram_client(monkeypatch):
@@ -92,6 +113,22 @@ async def test_get_chat_history_falls_back_for_invalid_limit(monkeypatch):
     fake_telegram.get_chat_history.assert_awaited_once_with(
         10,
         server.DEFAULT_MESSAGE_LIMIT,
+    )
+
+
+async def test_get_chat_history_with_topic_delegates_topic_id(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_MESSAGE_LIMIT", "50")
+    fake_telegram = SimpleNamespace(
+        get_chat_history=AsyncMock(return_value=[])
+    )
+    monkeypatch.setattr(server, "telegram", fake_telegram)
+
+    await server.get_chat_history(chat_id=10, limit=500, topic_id=42)
+
+    fake_telegram.get_chat_history.assert_awaited_once_with(
+        10,
+        50,
+        topic_id=42,
     )
 
 
@@ -137,6 +174,7 @@ async def test_mcp_tools_registered():
     assert names == {
         "get_status",
         "list_allowed_chats",
+        "list_allowed_topics",
         "check_chat_access",
         "get_chat_history",
         "search_allowed_messages",
@@ -157,14 +195,15 @@ async def test_stdio_server_lists_tools_and_answers_basic_calls():
                 tools = await session.list_tools()
                 status = await session.call_tool("get_status", arguments={})
                 chats = await session.call_tool("list_allowed_chats", arguments={})
+                topics = await session.call_tool("list_allowed_topics", arguments={})
                 access = await session.call_tool(
                     "check_chat_access",
                     arguments={"chat_id": 1},
                 )
 
-                return init, tools, status, chats, access
+                return init, tools, status, chats, topics, access
 
-    init, tools, status, chats, access = await asyncio.wait_for(
+    init, tools, status, chats, topics, access = await asyncio.wait_for(
         scenario(),
         timeout=40,
     )
@@ -173,6 +212,7 @@ async def test_stdio_server_lists_tools_and_answers_basic_calls():
     assert {tool.name for tool in tools.tools} == {
         "get_status",
         "list_allowed_chats",
+        "list_allowed_topics",
         "check_chat_access",
         "get_chat_history",
         "search_allowed_messages",
@@ -181,6 +221,8 @@ async def test_stdio_server_lists_tools_and_answers_basic_calls():
     assert _tool_json(status)["server"] == "online"
     assert chats.is_error is False
     assert isinstance(_tool_json_list(chats), list)
+    assert topics.is_error is False
+    assert isinstance(_tool_json_list(topics), list)
     assert access.is_error is False
     assert _tool_json(access)["chat_id"] == 1
     assert isinstance(_tool_json(access)["allowed"], bool)

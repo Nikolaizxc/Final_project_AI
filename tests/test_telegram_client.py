@@ -8,26 +8,40 @@ import telegram_client.client as client_mod
 
 
 class FakeMessage:
-    def __init__(self, message_id, text, date):
+    def __init__(self, message_id, text, date, reply_to=None, from_id=None):
         self.id = message_id
         self.message = text
         self.sender_id = 42
         self.date = date
+        self.reply_to = reply_to
+        self.from_id = from_id
 
 
 class FakeInner:
-    def __init__(self, messages=None, dialogs=None, delay=0):
+    def __init__(
+        self,
+        messages=None,
+        dialogs=None,
+        delay=0,
+        topics=None,
+        topic_search_results=None,
+    ):
         self.messages = messages or {}
         self.dialogs = dialogs or []
         self.delay = delay
+        self.topics = list(topics or [])
+        self.topic_search_results = topic_search_results or {}
         self.calls = []
         self.dialog_calls = []
+        self.raw_requests = []
+        self.input_entities = []
 
-    async def iter_messages(self, chat_id, search=None, limit=None):
+    async def iter_messages(self, chat_id, search=None, limit=None, reply_to=None):
         self.calls.append({
             "chat_id": int(chat_id),
             "search": search,
             "limit": limit,
+            "reply_to": reply_to,
         })
         items = list(self.messages.get(int(chat_id), []))
         if search:
@@ -44,6 +58,27 @@ class FakeInner:
         self.dialog_calls.append(limit)
         for dialog in self.dialogs[:limit]:
             yield dialog
+
+    async def get_input_entity(self, chat_id):
+        self.input_entities.append(int(chat_id))
+        return SimpleNamespace(chat_id=int(chat_id))
+
+    async def __call__(self, request):
+        self.raw_requests.append(request)
+        name = type(request).__name__
+        if name == "GetForumTopicsRequest":
+            return SimpleNamespace(
+                topics=list(self.topics),
+                messages=[],
+                count=len(self.topics),
+            )
+        if name == "SearchRequest":
+            return SimpleNamespace(
+                messages=list(
+                    self.topic_search_results.get(request.top_msg_id, [])
+                )
+            )
+        raise AssertionError(f"Unexpected raw request: {name}")
 
 
 @pytest.fixture
@@ -113,6 +148,7 @@ async def test_search_returns_empty_without_allowed_chats(
     patched_session,
 ):
     monkeypatch.setattr(client_mod, "get_allowed_chats", lambda: [])
+    monkeypatch.setattr(client_mod, "get_allowed_topics", lambda: [])
     client = make_client(FakeInner())
 
     result = await client.search_allowed_messages("test")
@@ -129,6 +165,7 @@ async def test_search_rechecks_access_per_chat(
         {"chat_id": 1, "title": "A"},
         {"chat_id": 2, "title": "B"},
     ])
+    monkeypatch.setattr(client_mod, "get_allowed_topics", lambda: [])
     monkeypatch.setattr(client_mod, "is_chat_allowed", lambda chat_id: chat_id == 2)
     now = datetime(2026, 12, 25, 12, 0, 0)
     inner = FakeInner(messages={
@@ -151,6 +188,7 @@ async def test_search_merges_chats_and_sorts_by_date(
         {"chat_id": 1, "title": "A"},
         {"chat_id": 2, "title": "B"},
     ])
+    monkeypatch.setattr(client_mod, "get_allowed_topics", lambda: [])
     monkeypatch.setattr(client_mod, "is_chat_allowed", lambda chat_id: True)
     now = datetime(2026, 12, 25, 12, 0, 0)
     old_a = [
@@ -179,6 +217,7 @@ async def test_search_uses_per_chat_cap_for_multiple_chats(
         {"chat_id": 1, "title": "A"},
         {"chat_id": 2, "title": "B"},
     ])
+    monkeypatch.setattr(client_mod, "get_allowed_topics", lambda: [])
     monkeypatch.setattr(client_mod, "is_chat_allowed", lambda chat_id: True)
     now = datetime(2026, 12, 25, 12, 0, 0)
     inner = FakeInner(messages={
@@ -200,6 +239,7 @@ async def test_search_single_chat_uses_requested_limit(
     monkeypatch.setattr(client_mod, "get_allowed_chats", lambda: [
         {"chat_id": 1, "title": "A"},
     ])
+    monkeypatch.setattr(client_mod, "get_allowed_topics", lambda: [])
     monkeypatch.setattr(client_mod, "is_chat_allowed", lambda chat_id: True)
     now = datetime(2026, 12, 25, 12, 0, 0)
     inner = FakeInner(messages={
@@ -323,6 +363,7 @@ async def test_list_dialogs_maps_types_filters_unknown_and_clamps_limit(
             "type": "user",
             "is_group": False,
             "is_channel": False,
+            "is_forum": False,
         },
         {
             "chat_id": 2,
@@ -330,6 +371,7 @@ async def test_list_dialogs_maps_types_filters_unknown_and_clamps_limit(
             "type": "group",
             "is_group": True,
             "is_channel": False,
+            "is_forum": False,
         },
         {
             "chat_id": 3,
@@ -337,6 +379,7 @@ async def test_list_dialogs_maps_types_filters_unknown_and_clamps_limit(
             "type": "channel",
             "is_group": False,
             "is_channel": True,
+            "is_forum": False,
         },
     ]
 
@@ -402,3 +445,183 @@ async def test_connect_disconnects_when_session_not_authorized(monkeypatch):
         await client_mod.TelegramUserClient().connect()
 
     assert created["client"].disconnected is True
+
+# ============================================================
+# Forum topics
+# ============================================================
+
+
+async def test_list_forum_topics_maps_topics_and_uses_raw_request(
+    patched_session,
+):
+    inner = FakeInner(topics=[
+        SimpleNamespace(id=1, title="General", closed=None, pinned=None),
+        SimpleNamespace(id=42, title="вопросы", closed=True, pinned=True),
+        SimpleNamespace(id=43, title="Флудилка", closed=False, pinned=False),
+    ])
+    client = make_client(inner)
+
+    result = await client.list_forum_topics(-100123, limit=50)
+
+    assert result == [
+        {
+            "topic_id": 1,
+            "title": "General",
+            "closed": False,
+            "pinned": False,
+            "is_general": True,
+        },
+        {
+            "topic_id": 42,
+            "title": "вопросы",
+            "closed": True,
+            "pinned": True,
+            "is_general": False,
+        },
+        {
+            "topic_id": 43,
+            "title": "Флудилка",
+            "closed": False,
+            "pinned": False,
+            "is_general": False,
+        },
+    ]
+    assert inner.input_entities == [-100123]
+    assert len(inner.raw_requests) == 1
+    request = inner.raw_requests[0]
+    assert type(request).__name__ == "GetForumTopicsRequest"
+    assert request.limit == 50
+    assert patched_session["connect_calls"] == 1
+    assert patched_session["disconnect_calls"] == 1
+
+
+async def test_get_chat_history_topic_denied_before_connect(
+    monkeypatch,
+    patched_session,
+):
+    monkeypatch.setattr(client_mod, "is_topic_allowed", lambda chat_id, topic_id: False)
+    client = make_client(FakeInner())
+
+    with pytest.raises(PermissionError, match="Тема не разрешена"):
+        await client.get_chat_history(5, topic_id=42)
+
+    assert patched_session["connect_calls"] == 0
+
+
+async def test_get_chat_history_without_topic_does_not_use_topic_access(
+    monkeypatch,
+    patched_session,
+):
+    monkeypatch.setattr(client_mod, "is_chat_allowed", lambda chat_id: False)
+    monkeypatch.setattr(client_mod, "is_topic_allowed", lambda chat_id, topic_id: True)
+    client = make_client(FakeInner())
+
+    with pytest.raises(PermissionError, match="Чат не разрешён"):
+        await client.get_chat_history(5)
+
+    assert patched_session["connect_calls"] == 0
+
+
+async def test_get_chat_history_topic_passes_reply_to_and_marks_topic(
+    monkeypatch,
+    patched_session,
+):
+    monkeypatch.setattr(client_mod, "is_topic_allowed", lambda chat_id, topic_id: True)
+    dates = [
+        datetime(2026, 12, 25, 12, 0, 0),
+        datetime(2026, 12, 24, 12, 0, 0),
+    ]
+    inner = FakeInner(messages={
+        5: [
+            FakeMessage(1, "new", dates[0]),
+            FakeMessage(2, "old", dates[1]),
+        ]
+    })
+    client = make_client(inner)
+
+    result = await client.get_chat_history(5, limit=5, topic_id=42)
+
+    assert inner.calls[0]["reply_to"] == 42
+    assert [item["message_id"] for item in result] == [2, 1]
+    assert all(item["topic_id"] == 42 for item in result)
+
+
+async def test_get_chat_history_general_topic_filters_other_topics(
+    monkeypatch,
+    patched_session,
+):
+    monkeypatch.setattr(client_mod, "is_topic_allowed", lambda chat_id, topic_id: True)
+    now = datetime(2026, 12, 25, 12, 0, 0)
+    topic_reply = SimpleNamespace(
+        forum_topic=True,
+        reply_to_top_id=42,
+        reply_to_msg_id=42,
+    )
+    ordinary_reply = SimpleNamespace(
+        forum_topic=False,
+        reply_to_top_id=None,
+        reply_to_msg_id=5,
+    )
+    inner = FakeInner(messages={
+        5: [
+            FakeMessage(3, "general new", now, reply_to=ordinary_reply),
+            FakeMessage(2, "other topic", now, reply_to=topic_reply),
+            FakeMessage(1, "general old", now),
+        ]
+    })
+    client = make_client(inner)
+
+    result = await client.get_chat_history(5, limit=2, topic_id=1)
+
+    assert inner.calls[0]["reply_to"] is None
+    assert inner.calls[0]["limit"] == 50
+    assert [item["message_id"] for item in result] == [1, 3]
+    assert all(item["topic_id"] == 1 for item in result)
+
+
+async def test_search_uses_topic_filter_for_allowed_topic(
+    monkeypatch,
+    patched_session,
+):
+    monkeypatch.setattr(client_mod, "get_allowed_chats", lambda: [])
+    monkeypatch.setattr(client_mod, "get_allowed_topics", lambda: [{
+        "chat_id": 5,
+        "topic_id": 42,
+        "title": "вопросы",
+        "chat_title": "Суирнеке",
+    }])
+    monkeypatch.setattr(
+        client_mod,
+        "is_topic_allowed",
+        lambda chat_id, topic_id: chat_id == 5 and topic_id == 42,
+    )
+    now = datetime(2026, 12, 25, 12, 0, 0)
+    inner = FakeInner(topic_search_results={
+        42: [
+            FakeMessage(
+                10,
+                "test question",
+                now,
+                from_id=SimpleNamespace(user_id=77),
+            )
+        ]
+    })
+    client = make_client(inner)
+
+    result = await client.search_allowed_messages("test", limit=5)
+
+    assert len(inner.raw_requests) == 1
+    request = inner.raw_requests[0]
+    assert type(request).__name__ == "SearchRequest"
+    assert request.top_msg_id == 42
+    assert request.q == "test"
+    assert result == [{
+        "chat_id": 5,
+        "chat_title": "Суирнеке",
+        "topic_id": 42,
+        "topic_title": "вопросы",
+        "message_id": 10,
+        "text": "test question",
+        "sender_id": 77,
+        "date": now.isoformat(),
+    }]
